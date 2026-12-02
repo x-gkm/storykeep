@@ -1,0 +1,92 @@
+[package]
+name = "storykeep-client"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+# The client only runs in the browser (wasm32-unknown-unknown, built with trunk).
+# On native targets it compiles to a stub binary so `cargo check --workspace` stays cheap.
+# Bevy's derive macros locate the `bevy` crate by reading the plain `[dependencies]`
+# table only, so it is declared here too (optional, never enabled on native).
+[dependencies]
+bevy = { version = "0.20.1", default-features = false, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+storykeep-shared.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+bevy = { version = "0.20.1", default-features = false, features = [
+    "std",
+    "async_executor",
+    "bevy_asset",
+    "bevy_log",
+    "bevy_state",
+    "bevy_window",
+    "bevy_winit",
+    "web",
+    "webgl2",
+    "keyboard",
+    "mouse",
+    "touch",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_pbr",
+    "bevy_light",
+    "bevy_mesh",
+    "bevy_camera",
+    "bevy_color",
+    "bevy_image",
+    "bevy_shader",
+    "bevy_material",
+    "bevy_picking",
+    "mesh_picking",
+    "bevy_gltf",
+    # glTF scenes are instantiated through reflection.
+    "reflect_auto_register",
+] }
+bevy_egui = { version = "0.43.1", default-features = false, features = [
+    "render",
+    "picking",
+    "default_fonts",
+] }
+# Must match `wasm-bindgen --version` from the nix dev shell exactly (see flake/web.nix).
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlImageElement",
+    "FileList",
+    "File",
+    "Blob",
+    "FormData",
+    "Headers",
+    "Request",
+    "RequestInit",
+    "RequestCredentials",
+    "Response",
+    "ImageBitmap",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2d",
+    "TextMetrics",
+    "CanvasGradient",
+    "ImageData",
+    "Event",
+    "MouseEvent",
+    "DragEvent",
+    "DataTransfer",
+    "DomRect",
+    "EventTarget",
+    "CssStyleDeclaration",
+    "Location",
+    "MessageEvent",
+    "WebSocket",
+] }
+async-channel = "2"
+console_error_panic_hook = "0.1"

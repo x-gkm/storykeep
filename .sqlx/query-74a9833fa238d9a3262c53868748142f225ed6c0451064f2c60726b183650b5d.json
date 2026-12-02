@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO box_shares (box_id, user_id) VALUES ($1, $2)\n           ON CONFLICT (box_id, user_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "74a9833fa238d9a3262c53868748142f225ed6c0451064f2c60726b183650b5d"
+}

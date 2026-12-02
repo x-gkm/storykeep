@@ -1,0 +1,68 @@
+//! Configuration read from environment variables.
+
+use std::{net::SocketAddr, path::PathBuf};
+
+use anyhow::{Context, Result};
+
+#[derive(Debug, Clone)]
+pub struct S3Config {
+    pub endpoint: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub bucket: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub database_url: String,
+    pub s3: S3Config,
+    pub bind_addr: SocketAddr,
+    /// `STATIC_DIR`, if set: serve the client from this directory. Unset: the client
+    /// embedded in the binary (`bundle` feature), else `dist`.
+    pub static_dir: Option<PathBuf>,
+    pub cookie_secure: bool,
+}
+
+fn required(name: &str) -> Result<String> {
+    std::env::var(name).with_context(|| format!("missing environment variable {name}"))
+}
+
+fn optional(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+pub fn parse_bool(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+impl S3Config {
+    pub fn from_env() -> Result<Self> {
+        Ok(Self {
+            endpoint: required("S3_ENDPOINT")?,
+            region: optional("S3_REGION").unwrap_or_else(|| "us-east-1".to_owned()),
+            access_key: required("S3_ACCESS_KEY")?,
+            secret_key: required("S3_SECRET_KEY")?,
+            bucket: required("S3_BUCKET")?,
+        })
+    }
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self> {
+        let bind_addr = optional("BIND_ADDR")
+            .unwrap_or_else(|| "127.0.0.1:3030".to_owned())
+            .parse()
+            .context("BIND_ADDR must be a socket address like 127.0.0.1:3030")?;
+        Ok(Self {
+            database_url: required("DATABASE_URL")?,
+            s3: S3Config::from_env()?,
+            bind_addr,
+            static_dir: optional("STATIC_DIR").map(Into::into),
+            cookie_secure: optional("COOKIE_SECURE").is_some_and(|v| parse_bool(&v)),
+        })
+    }
+}

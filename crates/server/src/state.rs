@@ -1,0 +1,45 @@
+//! Shared application state and startup wiring (DB pool, migrations, S3).
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+
+use crate::{config::Config, events::Events, storage::Storage};
+
+#[derive(Clone, Debug)]
+pub struct AppState {
+    pub db: PgPool,
+    pub storage: Storage,
+    pub cookie_secure: bool,
+    /// Open event sockets (live updates).
+    pub events: Events,
+}
+
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+pub async fn connect_db(url: &str) -> Result<PgPool> {
+    let pool = PgPoolOptions::new()
+        .max_connections(16)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(url)
+        .await
+        .context("connecting to Postgres")?;
+    MIGRATOR.run(&pool).await.context("running migrations")?;
+    Ok(pool)
+}
+
+impl AppState {
+    /// Connects to Postgres (running migrations) and S3 (creating the bucket).
+    pub async fn init(config: &Config) -> Result<Self> {
+        let db = connect_db(&config.database_url).await?;
+        let storage = Storage::new(&config.s3).await?;
+        storage.ensure_bucket().await?;
+        Ok(Self {
+            db,
+            storage,
+            cookie_secure: config.cookie_secure,
+            events: Events::default(),
+        })
+    }
+}

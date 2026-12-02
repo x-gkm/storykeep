@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE users SET\n             display_name = COALESCE($2, display_name),\n             find_name = COALESCE($3::text::citext, find_name)\n           WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5c455faa8563280c4813180dba3df69febcfb321d46d0c3c3a92f3eb2dd7ad55"
+}

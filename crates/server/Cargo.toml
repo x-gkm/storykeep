@@ -1,0 +1,38 @@
+[package]
+name = "storykeep-server"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+storykeep-shared.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+chrono.workspace = true
+thiserror.workspace = true
+anyhow = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+warp = { version = "0.4", features = ["server", "multipart", "websocket"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "uuid", "chrono", "json", "macros", "migrate"] }
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+argon2 = "0.6"
+sha2 = "0.11"
+rand = "0.10"
+base64 = "0.23"
+imagesize = "0.15"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Only with the `bundle` feature. `debug-embed`: embed in debug builds too (not read from disk).
+rust-embed = { version = "8.14.0", features = ["mime-guess", "debug-embed"], optional = true }
+
+[dev-dependencies]
+warp = { version = "0.4", features = ["test"] }
+
+[features]
+# Bake the built client (workspace `dist/`, from `trunk build --release`) into the binary,
+# so it alone serves the whole app. Fails to compile without `dist/`. See `build-release`.
+bundle = ["dep:rust-embed"]

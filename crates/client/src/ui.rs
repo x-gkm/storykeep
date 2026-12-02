@@ -1,0 +1,510 @@
+//! Shared egui plumbing: the paper-and-ink theme and fonts (applied to every egui
+//! context, including the floating 3D panels), the StoryKeep logo with its menu, toasts,
+//! and the "is the pointer / keyboard on the UI" flags the 3D interaction systems consult.
+//!
+//! Almost all UI lives on floating cards in the scene (see [`crate::panels`]); only the
+//! logo + menu, toasts and box name tags are drawn on the screen itself.
+
+use bevy::prelude::*;
+use bevy_egui::input::{FocusedNonWindowEguiContext, HoveredNonWindowEguiContext};
+use bevy_egui::{
+    EguiContext, EguiContexts, EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass,
+    PrimaryEguiContext, egui,
+};
+
+use crate::api::Api;
+use crate::editor;
+use crate::panels::{PanelContext, Panels};
+use crate::state::{AppState, Room, Session, Toasts};
+
+/// Screen-space drawing order within the primary egui pass.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiSet {
+    /// Things painted behind everything (e.g. box name tags).
+    Background,
+    /// Logo, menu, toasts.
+    Overlay,
+    End,
+}
+
+/// Whether the pointer / keyboard is taken by the UI. 3D input ignores them then.
+///
+/// Bare paper on a floating card doesn't take the pointer: clicks and drags there work
+/// the camera, and wheel scrolling no scroll area wants zooms it (see [`Self::scroll`]).
+#[derive(Resource, Default)]
+pub struct UiPointer {
+    /// The pointer is on something interactive (a widget on a card, the menu, toasts).
+    pub over_ui: bool,
+    /// The pointer is over a card at all: its wheel events go to the card's egui, and
+    /// reach the camera through [`Self::scroll`] only if nothing there scrolled.
+    pub over_panel: bool,
+    /// Wheel scrolling (egui points, up = positive) over the cards that nothing on
+    /// them used last frame.
+    pub scroll: f32,
+    pub wants_keyboard: bool,
+}
+
+/// Floating panels toggled from the menu.
+#[derive(Resource, Default)]
+pub struct UiToggles {
+    pub people_open: bool,
+    menu_open: bool,
+}
+
+pub struct UiPlugin;
+
+impl Plugin for UiPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(EguiPlugin::default())
+            // The main camera gets the primary context explicitly (see `camera.rs`):
+            // the floating panels have cameras of their own.
+            .insert_resource(EguiGlobalSettings {
+                auto_create_primary_context: false,
+                ..default()
+            })
+            .init_resource::<UiPointer>()
+            .init_resource::<UiToggles>()
+            .configure_sets(
+                EguiPrimaryContextPass,
+                (UiSet::Background, UiSet::Overlay, UiSet::End).chain(),
+            )
+            .add_systems(PreUpdate, theme_new_contexts)
+            .add_systems(
+                EguiPrimaryContextPass,
+                (logo_and_menu, toasts, boot_overlay).in_set(UiSet::Overlay),
+            )
+            .add_systems(EguiPrimaryContextPass, end_frame.in_set(UiSet::End))
+            .add_systems(OnEnter(AppState::Login), |mut t: ResMut<UiToggles>| {
+                *t = UiToggles::default();
+            });
+    }
+}
+
+/// Colours taken from the paper cards, ink and lacquer of the art style.
+pub mod palette {
+    use bevy_egui::egui::Color32;
+    pub const PAPER: Color32 = Color32::from_rgb(246, 239, 226);
+    pub const PAPER_EDGE: Color32 = Color32::from_rgb(214, 196, 166);
+    pub const FIELD: Color32 = Color32::from_rgb(255, 252, 246);
+    pub const FIELD_EDGE: Color32 = Color32::from_rgb(208, 192, 166);
+    pub const INK: Color32 = Color32::from_rgb(52, 38, 30);
+    pub const MUTED: Color32 = Color32::from_rgb(128, 110, 92);
+    /// Lacquer red of primary buttons.
+    pub const ACCENT: Color32 = Color32::from_rgb(140, 38, 26);
+    pub const ACCENT_TEXT: Color32 = Color32::from_rgb(252, 240, 226);
+    pub const BRASS: Color32 = Color32::from_rgb(176, 136, 70);
+    pub const ERROR: Color32 = Color32::from_rgb(168, 50, 31);
+    /// Logo on the dark tablecloth.
+    pub const CREAM: Color32 = Color32::from_rgb(240, 228, 208);
+}
+
+/// Font family of handwritten headings.
+pub fn heading_family() -> egui::FontFamily {
+    egui::FontFamily::Name("heading".into())
+}
+
+fn logo_family() -> egui::FontFamily {
+    egui::FontFamily::Name("logo".into())
+}
+
+fn fonts() -> egui::FontDefinitions {
+    use std::sync::Arc;
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, bytes) in [
+        ("lato", &include_bytes!("../fonts/Lato-Regular.ttf")[..]),
+        ("kalam", &include_bytes!("../fonts/Kalam-Bold.ttf")[..]),
+        (
+            "great_vibes",
+            &include_bytes!("../fonts/GreatVibes-Regular.ttf")[..],
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
+    }
+    // Lato for body text, keeping egui's fonts as fallbacks (symbols, emoji).
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "lato".into());
+    fonts
+        .families
+        .insert(heading_family(), vec!["kalam".into(), "lato".into()]);
+    fonts
+        .families
+        .insert(logo_family(), vec!["great_vibes".into(), "lato".into()]);
+    fonts
+}
+
+/// Applies the theme and fonts to a context.
+pub fn apply_theme(ctx: &egui::Context) {
+    use egui::{CornerRadius, FontFamily, FontId, Stroke, TextStyle};
+    ctx.set_fonts(fonts());
+    let mut visuals = egui::Visuals::light();
+    visuals.panel_fill = palette::PAPER;
+    visuals.window_fill = palette::PAPER;
+    visuals.extreme_bg_color = palette::FIELD;
+    visuals.faint_bg_color = egui::Color32::from_rgb(238, 228, 210);
+    visuals.override_text_color = Some(palette::INK);
+    visuals.hyperlink_color = palette::ACCENT;
+    visuals.selection.bg_fill = egui::Color32::from_rgb(226, 196, 160);
+    visuals.selection.stroke = Stroke::new(1.0, palette::INK);
+    visuals.text_edit_bg_color = Some(palette::FIELD);
+    visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.window_stroke = Stroke::new(1.0, palette::PAPER_EDGE);
+    for w in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+        &mut visuals.widgets.noninteractive,
+    ] {
+        w.corner_radius = CornerRadius::same(5);
+    }
+    // Buttons: cream paper with a tan edge, warming on hover.
+    let button = |w: &mut egui::style::WidgetVisuals, fill: egui::Color32, edge: egui::Color32| {
+        w.weak_bg_fill = fill;
+        w.bg_fill = fill;
+        w.bg_stroke = Stroke::new(1.0, edge);
+        w.fg_stroke = Stroke::new(1.0, palette::INK);
+    };
+    button(
+        &mut visuals.widgets.inactive,
+        egui::Color32::from_rgb(252, 247, 238),
+        palette::FIELD_EDGE,
+    );
+    button(
+        &mut visuals.widgets.hovered,
+        egui::Color32::from_rgb(244, 232, 212),
+        palette::BRASS,
+    );
+    button(
+        &mut visuals.widgets.active,
+        egui::Color32::from_rgb(232, 214, 186),
+        palette::BRASS,
+    );
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette::PAPER_EDGE);
+    ctx.set_visuals(visuals);
+
+    ctx.all_styles_mut(|style| {
+        style.text_styles = [
+            (TextStyle::Heading, FontId::new(26.0, heading_family())),
+            (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
+            (
+                TextStyle::Button,
+                FontId::new(14.0, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Small,
+                FontId::new(11.5, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Monospace,
+                FontId::new(13.5, FontFamily::Monospace),
+            ),
+        ]
+        .into();
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(12.0, 5.0);
+        style.spacing.interact_size.y = 28.0;
+        style.spacing.text_edit_width = 200.0;
+        // Selectable text would catch drags meant for the camera (see `UiPointer`).
+        style.interaction.selectable_labels = false;
+    });
+}
+
+fn theme_new_contexts(mut contexts: Query<&mut EguiContext, Added<EguiContext>>) {
+    for mut ctx in &mut contexts {
+        apply_theme(ctx.get_mut());
+    }
+}
+
+/// A primary action button (lacquer red).
+pub fn primary_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text)
+            .color(palette::ACCENT_TEXT)
+            .strong(),
+    )
+    .fill(palette::ACCENT)
+    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(96, 24, 16)))
+    .min_size(egui::vec2(0.0, 30.0))
+}
+
+/// Uppercase, letter-spaced subtitle (the art's small-caps lines).
+pub fn small_caps(ui: &mut egui::Ui, text: &str) {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &text.to_uppercase(),
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(11.0),
+            color: palette::MUTED,
+            extra_letter_spacing: 1.6,
+            ..default()
+        },
+    );
+    ui.label(job);
+}
+
+/// Handwritten card title.
+pub fn title(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).font(egui::FontId::new(27.0, heading_family())));
+}
+
+/// Field label above an input.
+pub fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(13.0).color(palette::INK));
+}
+
+/// Muted secondary text.
+pub fn muted(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text.into()).color(palette::MUTED)
+}
+
+/// `"2026-01-31"` style date for item metadata.
+pub fn short_date(t: &chrono::DateTime<chrono::Utc>) -> String {
+    t.format("%Y-%m-%d").to_string()
+}
+
+fn end_frame(
+    hovered_panel: Option<Res<HoveredNonWindowEguiContext>>,
+    focused_panel: Option<Res<FocusedNonWindowEguiContext>>,
+    mut contexts: Query<(
+        Entity,
+        &mut EguiContext,
+        Has<PrimaryEguiContext>,
+        Option<&PanelContext>,
+    )>,
+    mut panels: ResMut<Panels>,
+    mut pointer: ResMut<UiPointer>,
+) {
+    // One query for all contexts: `EguiContexts` would conflict with a second one.
+    let mut primary = None;
+    let mut panel_keyboard = false;
+    let mut panel_captures = false;
+    for (entity, mut ctx, is_primary, panel) in &mut contexts {
+        let ctx = ctx.get_mut();
+        if is_primary {
+            primary = Some(ctx.clone());
+            continue;
+        }
+        if focused_panel.as_ref().is_some_and(|f| f.0 == entity) {
+            panel_keyboard = ctx.egui_wants_keyboard_input();
+        }
+        if let Some(PanelContext(kind)) = panel
+            && hovered_panel.as_ref().is_some_and(|h| h.0 == entity)
+        {
+            panel_captures = panels.captures_pointer(*kind);
+        }
+    }
+    let scroll = panels.take_leftover_scroll();
+    let Some(ctx) = primary else {
+        return;
+    };
+    // Name tags live on the background layer and don't count as UI.
+    let over_screen_ui = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
+        ctx.layer_id_at(pos)
+            .is_some_and(|l| l.order != egui::Order::Background)
+    }) || ctx.egui_is_using_pointer();
+    let over_panel = hovered_panel.is_some();
+    let over_ui = over_screen_ui || (over_panel && panel_captures);
+    let wants_keyboard = ctx.egui_wants_keyboard_input() || panel_keyboard;
+    let next = UiPointer {
+        over_ui,
+        over_panel,
+        scroll,
+        wants_keyboard,
+    };
+    if pointer.over_ui != next.over_ui
+        || pointer.over_panel != next.over_panel
+        || pointer.scroll != next.scroll
+        || pointer.wants_keyboard != next.wants_keyboard
+    {
+        *pointer = next;
+    }
+}
+
+/// The script logo in the corner and its little menu.
+fn logo_and_menu(
+    mut contexts: EguiContexts,
+    state: Res<State<AppState>>,
+    session: Res<Session>,
+    room: Res<Room>,
+    mut toggles: ResMut<UiToggles>,
+    api: Res<Api>,
+) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    let in_room = *state.get() == AppState::Room;
+    egui::Area::new(egui::Id::new("logo"))
+        .anchor(egui::Align2::LEFT_TOP, egui::vec2(26.0, 14.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new("StoryKeep")
+                    .font(egui::FontId::new(46.0, logo_family()))
+                    .color(palette::CREAM),
+            );
+            if !in_room {
+                return;
+            }
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                "MENU",
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(12.0),
+                    color: palette::CREAM,
+                    extra_letter_spacing: 2.0,
+                    ..default()
+                },
+            );
+            let r = ui.add(egui::Label::new(job).selectable(false)).rect;
+            // A small chevron (none of the fonts has an arrow glyph), clickable too.
+            let (cx, cy) = (r.right() + 9.0, r.center().y);
+            let hit = r.with_max_x(cx + 6.0);
+            let menu = ui.interact(hit, egui::Id::new("menu-toggle"), egui::Sense::click());
+            let tip = if toggles.menu_open { -3.0 } else { 3.0 };
+            ui.painter().line(
+                vec![
+                    egui::pos2(cx - 4.0, cy - tip),
+                    egui::pos2(cx, cy + tip),
+                    egui::pos2(cx + 4.0, cy - tip),
+                ],
+                egui::Stroke::new(1.4, palette::CREAM),
+            );
+            if menu.clicked() {
+                toggles.menu_open = !toggles.menu_open;
+            }
+            if menu.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if !toggles.menu_open {
+                return;
+            }
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(palette::PAPER)
+                .stroke(egui::Stroke::new(1.0, palette::PAPER_EDGE))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::same(10))
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(90),
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(170.0);
+                    if let Some(me) = &session.me {
+                        small_caps(ui, &format!("Keeper {}", me.display_name));
+                        ui.add_space(2.0);
+                    }
+                    let item = |ui: &mut egui::Ui, text: &str| {
+                        ui.add(
+                            egui::Button::new(text)
+                                .frame(false)
+                                .min_size(egui::vec2(160.0, 26.0)),
+                        )
+                        .clicked()
+                    };
+                    if item(ui, "New memory box") {
+                        api.create_box(&editor::new_box_request(&room));
+                        toggles.menu_open = false;
+                    }
+                    let friends = if toggles.people_open {
+                        "Hide friends"
+                    } else {
+                        "Friends"
+                    };
+                    if item(ui, friends) {
+                        toggles.people_open = !toggles.people_open;
+                        toggles.menu_open = false;
+                    }
+                    ui.separator();
+                    if item(ui, "Log out") {
+                        api.logout();
+                        toggles.menu_open = false;
+                    }
+                });
+        });
+    if room.loading && in_room {
+        egui::Area::new(egui::Id::new("loading"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 20.0))
+            .show(ctx, |ui| {
+                ui.add(egui::Spinner::new().color(palette::CREAM));
+            });
+    }
+    Ok(())
+}
+
+fn toasts(mut contexts: EguiContexts, mut toasts: ResMut<Toasts>, time: Res<Time>) -> Result {
+    const LIFETIME: f32 = 5.0;
+    if toasts.list.is_empty() {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?;
+    let dt = time.delta_secs();
+    let mut dismissed = None;
+    egui::Area::new(egui::Id::new("toasts"))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -20.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            for (i, toast) in toasts.list.iter().enumerate() {
+                let fade = ((LIFETIME - toast.age) / 0.4).clamp(0.0, 1.0);
+                let color = if toast.error {
+                    palette::ERROR
+                } else {
+                    palette::INK
+                };
+                let frame = egui::Frame::new()
+                    .fill(palette::PAPER.gamma_multiply(fade))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        palette::PAPER_EDGE.gamma_multiply(fade),
+                    ))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(16, 9));
+                let response = frame
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(&toast.text).color(color.gamma_multiply(fade)),
+                        );
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                if response.clicked() {
+                    dismissed = Some(i);
+                }
+            }
+        });
+    if let Some(i) = dismissed {
+        toasts.list.remove(i);
+    }
+    for t in &mut toasts.list {
+        t.age += dt;
+    }
+    toasts.list.retain(|t| t.age < LIFETIME);
+    ctx.request_repaint();
+    Ok(())
+}
+
+fn boot_overlay(mut contexts: EguiContexts, state: Res<State<AppState>>) -> Result {
+    if *state.get() != AppState::Boot {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?;
+    egui::Area::new(egui::Id::new("boot"))
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().color(palette::CREAM));
+                ui.label(
+                    egui::RichText::new("Opening your keepsakes\u{2026}").color(palette::CREAM),
+                );
+            });
+        });
+    Ok(())
+}

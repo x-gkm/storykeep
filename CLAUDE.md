@@ -1,0 +1,62 @@
+# Storykeep
+
+3D "memory boxes" app. Users register/log in, find each other by a preshared `find_name`,
+connect, and create customizable 3D metal boxes (style, color, metallic/roughness, …) holding notes
+and images. Boxes can be shared with connections.
+
+## Layout
+
+- `crates/shared` – API contract (serde types). wasm-safe. **Change it deliberately**: both
+  server and client depend on it. Route table: `docs/api.md`.
+- `crates/server` – warp + sqlx (Postgres) + S3 (SeaweedFS) backend. Binary `storykeep-server`.
+- `crates/client` – Bevy app, **browser only** (wasm32-unknown-unknown, built with trunk).
+  Box models are assets: `crates/client/assets/models/<style>.glb`, one per `BoxStyle`
+  (node layout `Box > Base, Hinge > Lid`, materials `Body`/`Lining`/`Trim`; their size
+  must match `BoxStyle::dims` and the wall footprints in `surfaces.rs`).
+  The tablecloth is `crates/client/assets/textures/tablecloth.svg` (one seamless tile, drawn
+  by the browser for the 3D table and used as is by the loading screen in `index.html`).
+- Client UI: no sidebars. Every panel is a paper card floating in the 3D scene
+  (`crates/client/src/panels.rs`: one egui context per `PanelKind`, rendered to a texture
+  on a quad in the scene itself: depth-tested, so a box or its lid can hide it, except the
+  login and friends cards, drawn over the scene by the screen-UI camera, `PanelKind::on_top`; cards are
+  lifted to stay above the table; the box and item cards keep their size and place on screen as you zoom and slide out of the box's way,
+  `editor::CardsBeside`). No card scrolls as a whole: each grows to fit, and only a long part of it
+  scrolls (the box card's Customize tab, a long note on the item card, the friends card's lists of people), via `panels::scroll_area`, which keeps the wheel while it can scroll. Only the
+  logo/menu, toasts and box name tags are screen-space. Bare paper on a card passes clicks, drags and unused wheel scrolling on to
+  the camera; only widgets take the pointer (`UiPointer`). Camera: left drag pans, right
+  drag orbits (yaw + tilt), wheel zooms. Look: `docs/artstyle.jpeg`.
+- Boxes sit on one tabletop (mine, then ones shared with me; a shared box is the same box
+  for everyone). Each user arranges their own table: dragging a box moves it, its brass corner
+  knob turns it, saved per user as `BoxPlacement`. Items have an `ItemTransform` any box
+  member may change (the item picked up gets its own card, `PanelKind::Item`, left of the
+  box); its `surface` puts them on the floor, a wall, or the lid (inside or
+  on top; lid-top items come with every box as `MemoryBox::on_lid` and always show; the lid
+  shuts while the item in hand is on top, see `contents::LidDown`); face
+  geometry lives in `crates/client/src/surfaces.rs`.
+- Live updates: the server pushes `ServerEvent`s over a WebSocket (`crates/server/src/events.rs`,
+  `routes/events.rs`; client `live.rs`, applied where the data lives). **A handler that changes
+  something others see must publish it** (`state.events.publish(users, &event, sess.client)`,
+  `sess.client` so the change isn't echoed back to the tab that made it). See `docs/api.md`.
+- `migrations/` – sqlx migrations, applied by the server at startup.
+- `flake/` – Nix dev env (flake-parts + import-tree). `flake.nix` is generated: edit `flake/*.nix`
+  and run `nix run .#write-flake` if inputs change.
+
+## Dev workflow (inside `nix develop`)
+
+- Services (Postgres :5433, SeaweedFS S3 :8333): `backend-services` (TUI) or
+  `backend-services up -t=false` (headless). Data goes in `./data/`.
+- Env vars come from the dev shell: `DATABASE_URL`, `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY`,
+  `S3_SECRET_KEY`, `S3_BUCKET`. Server also reads `BIND_ADDR` (default `127.0.0.1:3030`),
+  `STATIC_DIR` (default: the embedded client with `--features bundle`, else `dist`),
+  `COOKIE_SECURE` (default false).
+- Server: `cargo run -p storykeep-server`
+- Client: `cd crates/client && trunk serve` → http://127.0.0.1:8000 (proxies `/api` to :3030).
+- sqlx: queries use the compile-time macros; after changing SQL run
+  `cargo sqlx prepare --workspace` with the DB up and commit `.sqlx/`. Builds without a DB use
+  `SQLX_OFFLINE=true` (needed for `cargo check --workspace` when Postgres is down).
+- Release: `build-release` → `target/release/storykeep-server`, one binary holding the
+  API, migrations and the client (trunk release build of `dist/`, embedded by the server's
+  `bundle` feature; `STATIC_DIR`, if set, still overrides it). Postgres and the S3 store stay
+  external: run it with the env vars above (`BIND_ADDR`, `COOKIE_SECURE=true` behind HTTPS).
+- Checks: `cargo clippy --workspace --all-targets`, `cargo test --workspace`,
+  `cargo check -p storykeep-client --target wasm32-unknown-unknown`, `nix fmt`.

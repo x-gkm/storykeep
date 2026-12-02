@@ -1,0 +1,428 @@
+//! `/api/boxes/{id}/items`: notes and images inside a box.
+
+use chrono::{DateTime, Utc};
+use sqlx::{PgExecutor, types::Json};
+use storykeep_shared::{
+    BoxItem, BoxRole, CreateItemRequest, ImageInfo, ItemContent, ItemTransform, PublicUser,
+    ServerEvent, UpdateItemRequest,
+};
+use uuid::Uuid;
+use warp::{Filter, filters::BoxedFilter, http::StatusCode, reply::Response};
+
+use super::{boxes, json, json_body, json_status, no_content, run, with_state};
+use crate::{
+    auth::{Session, auth, csrf},
+    error::{AppError, AppResult},
+    state::AppState,
+    validate,
+};
+
+struct ItemRow {
+    id: Uuid,
+    box_id: Uuid,
+    author_id: Uuid,
+    author_display_name: String,
+    kind: String,
+    title: Option<String>,
+    body: Option<String>,
+    caption: Option<String>,
+    image_id: Option<Uuid>,
+    image_content_type: Option<String>,
+    image_size_bytes: Option<i64>,
+    image_width: Option<i32>,
+    image_height: Option<i32>,
+    transform: Option<Json<ItemTransform>>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl ItemRow {
+    fn into_api(self) -> AppResult<BoxItem> {
+        let content = match self.kind.as_str() {
+            "note" => ItemContent::Note {
+                title: self.title.unwrap_or_default(),
+                body: self.body.unwrap_or_default(),
+            },
+            "image" => {
+                let (Some(id), Some(content_type), Some(size_bytes)) = (
+                    self.image_id,
+                    self.image_content_type,
+                    self.image_size_bytes,
+                ) else {
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "image item {} without image",
+                        self.id
+                    )));
+                };
+                ItemContent::Image {
+                    image: ImageInfo {
+                        id,
+                        content_type,
+                        size_bytes,
+                        width: self.image_width,
+                        height: self.image_height,
+                        url: ImageInfo::url_for(id),
+                    },
+                    caption: self.caption.unwrap_or_default(),
+                }
+            }
+            other => {
+                return Err(AppError::Internal(anyhow::anyhow!(
+                    "bad item kind {other:?}"
+                )));
+            }
+        };
+        Ok(BoxItem {
+            id: self.id,
+            box_id: self.box_id,
+            author: PublicUser {
+                id: self.author_id,
+                display_name: self.author_display_name,
+            },
+            content,
+            transform: self.transform.map(|t| t.0),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+/// All items of a box, oldest first. Caller must have checked visibility.
+pub async fn load_for_box(db: impl PgExecutor<'_>, box_id: Uuid) -> AppResult<Vec<BoxItem>> {
+    sqlx::query_as!(
+        ItemRow,
+        r#"SELECT i.id, i.box_id, i.author_id, u.display_name AS author_display_name,
+                  i.kind, i.title, i.body, i.caption, i.image_id,
+                  im.content_type AS "image_content_type?", im.size_bytes AS "image_size_bytes?",
+                  im.width AS "image_width?", im.height AS "image_height?",
+                  i.transform AS "transform: Json<ItemTransform>",
+                  i.created_at, i.updated_at
+           FROM box_items i
+           JOIN users u ON u.id = i.author_id
+           LEFT JOIN images im ON im.id = i.image_id
+           WHERE i.box_id = $1
+           ORDER BY i.created_at, i.id"#,
+        box_id
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(ItemRow::into_api)
+    .collect()
+}
+
+/// Items lying on top of the lids of `box_ids` (oldest first), by box. Caller must have
+/// checked visibility.
+pub async fn load_on_lids(
+    db: impl PgExecutor<'_>,
+    box_ids: &[Uuid],
+) -> AppResult<std::collections::HashMap<Uuid, Vec<BoxItem>>> {
+    let rows = sqlx::query_as!(
+        ItemRow,
+        r#"SELECT i.id, i.box_id, i.author_id, u.display_name AS author_display_name,
+                  i.kind, i.title, i.body, i.caption, i.image_id,
+                  im.content_type AS "image_content_type?", im.size_bytes AS "image_size_bytes?",
+                  im.width AS "image_width?", im.height AS "image_height?",
+                  i.transform AS "transform: Json<ItemTransform>",
+                  i.created_at, i.updated_at
+           FROM box_items i
+           JOIN users u ON u.id = i.author_id
+           LEFT JOIN images im ON im.id = i.image_id
+           WHERE i.box_id = ANY($1) AND i.transform->>'surface' = 'lid_top'
+           ORDER BY i.created_at, i.id"#,
+        box_ids
+    )
+    .fetch_all(db)
+    .await?;
+    let mut by_box = std::collections::HashMap::<Uuid, Vec<BoxItem>>::new();
+    for row in rows {
+        let item = row.into_api()?;
+        by_box.entry(item.box_id).or_default().push(item);
+    }
+    Ok(by_box)
+}
+
+async fn load_one(db: impl PgExecutor<'_>, box_id: Uuid, item_id: Uuid) -> AppResult<BoxItem> {
+    sqlx::query_as!(
+        ItemRow,
+        r#"SELECT i.id, i.box_id, i.author_id, u.display_name AS author_display_name,
+                  i.kind, i.title, i.body, i.caption, i.image_id,
+                  im.content_type AS "image_content_type?", im.size_bytes AS "image_size_bytes?",
+                  im.width AS "image_width?", im.height AS "image_height?",
+                  i.transform AS "transform: Json<ItemTransform>",
+                  i.created_at, i.updated_at
+           FROM box_items i
+           JOIN users u ON u.id = i.author_id
+           LEFT JOIN images im ON im.id = i.image_id
+           WHERE i.box_id = $1 AND i.id = $2"#,
+        box_id,
+        item_id
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or(AppError::NotFound)?
+    .into_api()
+}
+
+pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
+    let create = warp::path!("boxes" / Uuid / "items")
+        .and(warp::post())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and(json_body())
+        .and_then(|bid, s, sess, body| run(create(s, sess, bid, body)));
+
+    let update = warp::path!("boxes" / Uuid / "items" / Uuid)
+        .and(warp::patch())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and(json_body())
+        .and_then(|bid, iid, s, sess, body| run(update(s, sess, bid, iid, body)));
+
+    let delete = warp::path!("boxes" / Uuid / "items" / Uuid)
+        .and(warp::delete())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|bid, iid, s, sess| run(delete(s, sess, bid, iid)));
+
+    let place = warp::path!("boxes" / Uuid / "items" / Uuid / "transform")
+        .and(warp::put())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state))
+        .and(json_body())
+        .and_then(|bid, iid, s, sess, body| run(place(s, sess, bid, iid, body)));
+
+    create
+        .or(update)
+        .unify()
+        .or(place)
+        .unify()
+        .or(delete)
+        .unify()
+        .boxed()
+}
+
+async fn create(
+    state: AppState,
+    sess: Session,
+    box_id: Uuid,
+    req: CreateItemRequest,
+) -> AppResult<Response> {
+    let me = sess.user_id;
+    boxes::role(&state.db, box_id, me).await?;
+    let id = Uuid::new_v4();
+    match req {
+        CreateItemRequest::Note {
+            title,
+            body,
+            transform,
+        } => {
+            if let Some(t) = &transform {
+                validate::transform(t)?;
+            }
+            let title = validate::note_title(&title)?;
+            let body = validate::note_body(&body)?;
+            if title.is_empty() && body.trim().is_empty() {
+                return Err(AppError::bad_request("a note needs a title or a body"));
+            }
+            sqlx::query!(
+                r#"INSERT INTO box_items (id, box_id, author_id, kind, title, body, transform)
+                   VALUES ($1, $2, $3, 'note', $4, $5, $6)"#,
+                id,
+                box_id,
+                me,
+                title,
+                body,
+                transform.as_ref().map(Json) as _,
+            )
+            .execute(&state.db)
+            .await?;
+        }
+        CreateItemRequest::Image {
+            image_id,
+            caption,
+            transform,
+        } => {
+            if let Some(t) = &transform {
+                validate::transform(t)?;
+            }
+            let caption = validate::caption(&caption)?;
+            let owned = sqlx::query_scalar!(
+                r#"SELECT EXISTS (SELECT 1 FROM images WHERE id = $1 AND owner_id = $2) AS "e!""#,
+                image_id,
+                me
+            )
+            .fetch_one(&state.db)
+            .await?;
+            if !owned {
+                return Err(AppError::bad_request(
+                    "image_id must refer to an image you uploaded",
+                ));
+            }
+            sqlx::query!(
+                r#"INSERT INTO box_items (id, box_id, author_id, kind, image_id, caption, transform)
+                   VALUES ($1, $2, $3, 'image', $4, $5, $6)"#,
+                id,
+                box_id,
+                me,
+                image_id,
+                caption,
+                transform.as_ref().map(Json) as _,
+            )
+            .execute(&state.db)
+            .await?;
+        }
+    }
+    let item = load_one(&state.db, box_id, id).await?;
+    publish(
+        &state,
+        &sess,
+        box_id,
+        ServerEvent::ItemCreated { item: item.clone() },
+    )
+    .await?;
+    Ok(json_status(&item, StatusCode::CREATED))
+}
+
+/// Loads the item and checks the caller may modify it (author or box owner).
+async fn load_editable(
+    state: &AppState,
+    me: Uuid,
+    box_id: Uuid,
+    item_id: Uuid,
+) -> AppResult<BoxItem> {
+    let role = boxes::role(&state.db, box_id, me).await?;
+    let item = load_one(&state.db, box_id, item_id).await?;
+    if role != BoxRole::Owner && item.author.id != me {
+        return Err(AppError::forbidden(
+            "only the author or the box owner can change this item",
+        ));
+    }
+    Ok(item)
+}
+
+async fn update(
+    state: AppState,
+    sess: Session,
+    box_id: Uuid,
+    item_id: Uuid,
+    req: UpdateItemRequest,
+) -> AppResult<Response> {
+    let item = load_editable(&state, sess.user_id, box_id, item_id).await?;
+    match item.content {
+        ItemContent::Note { title, body } => {
+            let title = match req.title {
+                Some(t) => validate::note_title(&t)?,
+                None => title,
+            };
+            let body = match req.body {
+                Some(b) => validate::note_body(&b)?,
+                None => body,
+            };
+            if title.is_empty() && body.trim().is_empty() {
+                return Err(AppError::bad_request("a note needs a title or a body"));
+            }
+            sqlx::query!(
+                "UPDATE box_items SET title = $2, body = $3, updated_at = now() WHERE id = $1",
+                item_id,
+                title,
+                body
+            )
+            .execute(&state.db)
+            .await?;
+        }
+        ItemContent::Image { .. } => {
+            if let Some(c) = req.caption {
+                let caption = validate::caption(&c)?;
+                sqlx::query!(
+                    "UPDATE box_items SET caption = $2, updated_at = now() WHERE id = $1",
+                    item_id,
+                    caption
+                )
+                .execute(&state.db)
+                .await?;
+            }
+        }
+    }
+    updated(&state, &sess, box_id, item_id).await
+}
+
+/// Answers with the changed item, and tells the others.
+async fn updated(
+    state: &AppState,
+    sess: &Session,
+    box_id: Uuid,
+    item_id: Uuid,
+) -> AppResult<Response> {
+    let item = load_one(&state.db, box_id, item_id).await?;
+    publish(
+        state,
+        sess,
+        box_id,
+        ServerEvent::ItemUpdated { item: item.clone() },
+    )
+    .await?;
+    Ok(json(&item))
+}
+
+/// Tells everybody with the box on their table (but the request's own socket).
+async fn publish(
+    state: &AppState,
+    sess: &Session,
+    box_id: Uuid,
+    event: ServerEvent,
+) -> AppResult<()> {
+    let members = boxes::members(&state.db, box_id).await?;
+    state.events.publish(members, &event, sess.client);
+    Ok(())
+}
+
+async fn delete(
+    state: AppState,
+    sess: Session,
+    box_id: Uuid,
+    item_id: Uuid,
+) -> AppResult<Response> {
+    load_editable(&state, sess.user_id, box_id, item_id).await?;
+    sqlx::query!("DELETE FROM box_items WHERE id = $1", item_id)
+        .execute(&state.db)
+        .await?;
+    publish(
+        &state,
+        &sess,
+        box_id,
+        ServerEvent::ItemDeleted { box_id, item_id },
+    )
+    .await?;
+    Ok(no_content())
+}
+
+/// Moves an item inside its box. Any member of the box may do this: a shared box is one
+/// box, so everybody sees (and can rearrange) the same contents.
+async fn place(
+    state: AppState,
+    sess: Session,
+    box_id: Uuid,
+    item_id: Uuid,
+    transform: ItemTransform,
+) -> AppResult<Response> {
+    boxes::role(&state.db, box_id, sess.user_id).await?;
+    validate::transform(&transform)?;
+    let updated = sqlx::query!(
+        "UPDATE box_items SET transform = $3 WHERE id = $2 AND box_id = $1",
+        box_id,
+        item_id,
+        Json(&transform) as _,
+    )
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(AppError::NotFound);
+    }
+    self::updated(&state, &sess, box_id, item_id).await
+}

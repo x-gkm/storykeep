@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+    <meta name="theme-color" content="#0b0605" />
+    <title>Storykeep</title>
+    <link data-trunk rel="copy-dir" href="assets" />
+    <link data-trunk rel="rust" data-wasm-opt="z" data-bin="storykeep-client" />
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0b0605;
+        font-family: system-ui, sans-serif;
+      }
+      #storykeep {
+        display: block;
+        width: 100%;
+        height: 100%;
+        outline: none;
+        /* Bevy/egui handle touch gestures themselves. */
+        touch-action: none;
+      }
+      #loading {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #d9b99a;
+        font-size: 18px;
+        letter-spacing: 0.04em;
+        text-shadow: 0 1px 3px #000;
+        pointer-events: none;
+        /* The table's cloth (assets/textures/tablecloth.svg, as in the 3D scene),
+           darkened like under the lamp and fading into the dark room at the edges. */
+        background:
+          radial-gradient(ellipse at 50% 45%, rgba(11, 6, 5, 0.1) 0%, rgba(11, 6, 5, 0.55) 45%, #0b0605 85%),
+          linear-gradient(rgba(0, 0, 0, 0.3), rgba(0, 0, 0, 0.3)),
+          url("assets/textures/tablecloth.svg") center / 220px repeat,
+          #0b0605;
+      }
+      #storykeep:not([data-loading]) ~ #loading { display: none; }
+    </style>
+  </head>
+  <body>
+    <!-- Right-drag turns the camera: no context menu. -->
+    <canvas id="storykeep" data-loading tabindex="0" oncontextmenu="return false"></canvas>
+    <div id="loading">opening storykeep&hellip;</div>
+    <script>
+      // Hide the loading hint once Bevy has sized the canvas (it sets width/height).
+      (function () {
+        const canvas = document.getElementById("storykeep");
+        const done = () => canvas.removeAttribute("data-loading");
+        new MutationObserver((_, obs) => { done(); obs.disconnect(); })
+          .observe(canvas, { attributes: true, attributeFilter: ["width", "height", "style"] });
+      })();
+    </script>
+  </body>
+</html>

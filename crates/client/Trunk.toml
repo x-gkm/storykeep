@@ -1,0 +1,18 @@
+[build]
+target = "index.html"
+# The server serves STATIC_DIR=dist (workspace root) in production.
+dist = "../../dist"
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8000
+
+# Same-origin API in dev: the session cookie just works.
+[[proxy]]
+backend = "http://127.0.0.1:3030/api/"
+
+# The live-updates WebSocket (`live.rs`). Trunk's WebSocket proxy takes every path
+# under it and only GET, so it gets a path of its own (the ticket is a POST next to it).
+[[proxy]]
+backend = "ws://127.0.0.1:3030/api/events/socket"
+ws = true

@@ -1,0 +1,60 @@
+use std::path::PathBuf;
+
+use anyhow::Result;
+use storykeep_server::{
+    AppState, app, config::Config, routes::static_files::Client, spawn_background_tasks,
+};
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,storykeep_server=debug")),
+        )
+        .init();
+
+    let config = Config::from_env()?;
+    let state = AppState::init(&config).await?;
+    spawn_background_tasks(state.clone());
+
+    let client = client(config.static_dir.clone());
+
+    let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
+    tracing::info!(addr = %config.bind_addr, "listening");
+    warp::serve(app(state, client))
+        .incoming(listener)
+        .graceful(async {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("shutting down");
+        })
+        .run()
+        .await;
+    Ok(())
+}
+
+/// Where to serve the client from: `STATIC_DIR` if set, else the embedded copy (`bundle`
+/// feature), else `./dist`. `None` (API only) if that has no `index.html`.
+fn client(static_dir: Option<PathBuf>) -> Option<Client> {
+    #[cfg(feature = "bundle")]
+    if static_dir.is_none() {
+        if storykeep_server::routes::static_files::embedded_has_index() {
+            tracing::info!("serving the embedded client");
+            return Some(Client::Embedded);
+        }
+        tracing::warn!("the embedded client has no index.html; serving API only");
+        return None;
+    }
+    let dir = static_dir.unwrap_or_else(|| "dist".into());
+    if dir.join("index.html").is_file() {
+        tracing::info!(dir = %dir.display(), "serving static files");
+        Some(Client::Dir(dir))
+    } else {
+        tracing::info!(
+            dir = %dir.display(),
+            "no index.html in static dir; serving API only"
+        );
+        None
+    }
+}

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT owner_id AS \"user_id!\" FROM memory_boxes WHERE id = $1\n           UNION\n           SELECT user_id AS \"user_id!\" FROM box_shares WHERE box_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1a9c4b55b2bc3e0dbc4817514a7e803ab00f567b7cba2750fdce01395c964710"
+}

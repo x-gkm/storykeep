@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE connections SET status = 'accepted', accepted_at = now()\n           WHERE id = $1 AND addressee_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c8bd67b507187f25be7e742f2bb798e98c48f421f30a68d7058ea44825fd1b4a"
+}

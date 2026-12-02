@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1 FROM connections\n             WHERE status = 'accepted'\n               AND ((requester_id = $1 AND addressee_id = $2)\n                 OR (requester_id = $2 AND addressee_id = $1))\n           ) AS \"exists!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "013d8d59db8ac47e40b2e672c7ea098d15786790300898fbb120e3d738b2f1bf"
+}

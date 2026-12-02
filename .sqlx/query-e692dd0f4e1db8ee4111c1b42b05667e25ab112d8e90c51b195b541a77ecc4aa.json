@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT im.s3_key, im.content_type FROM images im\n           WHERE im.id = $1\n             AND (im.owner_id = $2 OR EXISTS (\n                   SELECT 1 FROM box_items i JOIN memory_boxes b ON b.id = i.box_id\n                   WHERE i.image_id = im.id\n                     AND (b.owner_id = $2 OR EXISTS (\n                           SELECT 1 FROM box_shares s WHERE s.box_id = b.id AND s.user_id = $2))))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "s3_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "images",
+            "name": "s3_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "content_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "images",
+            "name": "content_type"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "e692dd0f4e1db8ee4111c1b42b05667e25ab112d8e90c51b195b541a77ecc4aa"
+}

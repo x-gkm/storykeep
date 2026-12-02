@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM images im\n           WHERE im.id IN (\n             SELECT o.id FROM images o\n             WHERE o.created_at < now() - make_interval(secs => $1)\n               AND NOT EXISTS (SELECT 1 FROM box_items i WHERE i.image_id = o.id)\n             ORDER BY o.created_at\n             LIMIT 500\n             FOR UPDATE SKIP LOCKED)\n           RETURNING im.s3_key",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "s3_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "images",
+            "name": "s3_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2ffded44a1f530fc23cb862369bf0037753c42dbcd0914ffb341ad5bf3a21b44"
+}

@@ -1,0 +1,73 @@
+# Storykeep HTTP API
+
+All routes are under `/api`, take and return JSON (types in `crates/shared/src/lib.rs`),
+and need a valid `sk_session` cookie unless marked *public*. Errors return `ApiError`
+with the matching status code. IDs are UUIDs.
+
+## Session cookie
+
+`sk_session=<base64url 32 random bytes>; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`
+(+ `Secure` when `COOKIE_SECURE=true`). The DB stores only `sha256(token)`. Sessions slide:
+`last_seen_at` / `expires_at` are bumped on use (at most once a minute). Logout deletes the row
+and clears the cookie.
+
+The client is served from the same origin as the API (trunk proxies `/api` in dev, the
+server serves `dist/` in prod), so no CORS is needed. State-changing requests
+(POST/PUT/PATCH/DELETE) must carry `X-Requested-With: storykeep` as CSRF protection;
+the server rejects them with 403 otherwise.
+
+## Routes
+
+| Method | Path | Body | Response | Notes |
+|---|---|---|---|---|
+| POST | /api/auth/register | RegisterRequest | 201 Me + cookie | *public*. 409 if username or find_name taken |
+| POST | /api/auth/login | LoginRequest | 200 Me + cookie | *public*. 401 on bad credentials (same message for unknown user) |
+| POST | /api/auth/logout | – | 204 | clears cookie |
+| GET | /api/me | – | Me | 401 if not logged in (client uses this to check the session on startup) |
+| PATCH | /api/me | UpdateMeRequest | Me | |
+| GET | /api/users/find?name=… | – | PublicUser | exact, case-insensitive find_name match; 404 otherwise |
+| GET | /api/connections | – | Vec\<Connection\> | pending (both directions) + accepted |
+| POST | /api/connections | ConnectRequest | 201 Connection | if the other user already has a pending request to the caller, it becomes accepted. 409 if already connected/pending. 400 on self |
+| POST | /api/connections/{id}/accept | – | Connection | addressee only |
+| DELETE | /api/connections/{id} | – | 204 | either side; also removes box_shares between the two users |
+| GET | /api/boxes | – | Vec\<MemoryBox\> | owned + shared with caller (the client lays them out on one tabletop; there is no visiting other users). Each carries `on_lid`: its items on top of the lid, shown even while it is shut |
+| POST | /api/boxes | CreateBoxRequest | 201 MemoryBox | |
+| GET | /api/boxes/{id} | – | BoxDetail | owner or shared |
+| PATCH | /api/boxes/{id} | UpdateBoxRequest | MemoryBox | owner only |
+| DELETE | /api/boxes/{id} | – | 204 | owner only; deletes items (images remain until GC) |
+| PUT | /api/boxes/{id}/shares/{user_id} | – | 204 | owner only; target must be an accepted connection |
+| DELETE | /api/boxes/{id}/shares/{user_id} | – | 204 | owner, or the user it is shared with when `user_id` is themselves (taking it off their own table); also forgets where that user had put the box |
+| PUT | /api/boxes/{id}/placement | BoxPlacement | 204 | owner or shared: where the box stands on the *caller's* table (each user arranges their own; returned as `MemoryBox::placement`) |
+| DELETE | /api/boxes/{id}/placement | – | 204 | owner or shared: back to the client's automatic layout |
+| POST | /api/boxes/{id}/items | CreateItemRequest | 201 BoxItem | owner or shared |
+| PATCH | /api/boxes/{id}/items/{item_id} | UpdateItemRequest | BoxItem | author or box owner |
+| PUT | /api/boxes/{id}/items/{item_id}/transform | ItemTransform | BoxItem | any box member (owner or shared): moves the item; `surface` picks the floor, a wall, the underside or the top of the lid (absent = floor) |
+| DELETE | /api/boxes/{id}/items/{item_id} | – | 204 | author or box owner |
+| POST | /api/images | multipart, field `file` | 201 ImageInfo | ≤ MAX_IMAGE_BYTES, ALLOWED_IMAGE_TYPES; type is sniffed from the bytes, not trusted from the client |
+| GET | /api/images/{id} | – | image bytes | uploader, or anyone who can see a box containing it. `Cache-Control: private, max-age=31536000, immutable` |
+| GET | /api/health | – | 200 "ok" | *public* |
+| POST | /api/events/ticket | – | EventTicket | a one-time ticket for the event socket, good for 30 s |
+| GET | /api/events/socket?ticket=… | – | WebSocket | live updates, see below. The ticket is the auth (no cookie needed); 401 if unknown, used or expired |
+
+## Live updates
+
+While in the room the client keeps a WebSocket open on `/api/events/socket`. It gets
+the ticket first, with a normal authenticated request that carries the CSRF header, so
+another site can't open a socket as the user. This also works behind proxies that don't
+pass cookies on to WebSockets. The server sends JSON text frames, each a
+`ServerEvent`. The first is `hello`, which carries the socket's `client_id`. The client
+sends it as `X-Storykeep-Client` on its requests, and changes made by those requests
+aren't echoed back to that socket. The server pings every 30 s and checks the session
+each time. A socket whose session has ended (logout, expiry) is closed.
+
+| Event | To | Client does |
+|---|---|---|
+| `connections` | both sides of a request / accept / removal | `GET /api/connections` |
+| `boxes` | a box's members when it is deleted; the user a box is shared with or unshared from; both sides when a connection is removed; my other tabs on create / placement | `GET /api/boxes` |
+| `box_shares` | my other tabs when I share / unshare; the owner when someone takes a box shared with them off their table | `GET /api/boxes/{id}` if open |
+| `box_updated` | box members on rename / restyle | takes name, style, appearance |
+| `item_created`, `item_updated`, `item_deleted` | box members | applies the item (open box contents, or a shut box's `on_lid` / `item_count`) |
+
+Events carry only what's the same for every viewer. Anything per user (a box's role
+and placement) is fetched again. After a reconnect the client fetches everything again,
+because it may have missed events.

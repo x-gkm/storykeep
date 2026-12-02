@@ -1,0 +1,1211 @@
+//! Integration tests against the real local Postgres + S3 (`backend-services up`).
+//! Each test is skipped (passes with a note) if the services aren't reachable.
+//! Users get a random per-test prefix, so tests don't collide and can run in parallel.
+
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use storykeep_server::{AppState, api, config::S3Config, state::connect_db, storage::Storage};
+use storykeep_shared::{
+    ApiError, BoxDetail, BoxItem, BoxRole, BoxStyle, CLIENT_ID_HEADER, Connection,
+    ConnectionStatus, ErrorCode, EventTicket, ImageInfo, ItemContent, Me, MemoryBox, PublicUser,
+    ServerEvent,
+};
+use uuid::Uuid;
+use warp::{
+    filters::BoxedFilter,
+    http::{Response, StatusCode},
+    reply::Response as WarpResponse,
+};
+
+type Api = BoxedFilter<(WarpResponse,)>;
+
+/// Builds the API filter, or `None` (skip) if Postgres/S3 aren't available.
+async fn setup() -> Option<Api> {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        eprintln!("DATABASE_URL not set; skipping");
+        return None;
+    };
+    let db = match connect_db(&url).await {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Postgres unreachable ({e:#}); skipping");
+            return None;
+        }
+    };
+    let s3 = match S3Config::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("S3 not configured ({e:#}); skipping");
+            return None;
+        }
+    };
+    let storage = Storage::new(&s3).await.expect("s3 client");
+    if let Err(e) = storage.ensure_bucket().await {
+        eprintln!("S3 unreachable ({e:#}); skipping");
+        return None;
+    }
+    Some(api(AppState {
+        db,
+        storage,
+        cookie_secure: false,
+        events: Default::default(),
+    }))
+}
+
+macro_rules! setup_or_skip {
+    () => {
+        match setup().await {
+            Some(api) => api,
+            None => return,
+        }
+    };
+}
+
+fn prefix() -> String {
+    Uuid::new_v4().simple().to_string()[..10].to_owned()
+}
+
+/// A logged-in (or anonymous) test client.
+struct Client<'a> {
+    api: &'a Api,
+    cookie: Option<String>,
+    csrf: bool,
+}
+
+struct Resp {
+    status: StatusCode,
+    headers: warp::http::HeaderMap,
+    body: bytes::Bytes,
+}
+
+impl Resp {
+    fn json<T: DeserializeOwned>(&self) -> T {
+        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
+            panic!(
+                "bad json ({e}) status {}: {}",
+                self.status,
+                String::from_utf8_lossy(&self.body)
+            )
+        })
+    }
+
+    fn error(&self) -> ApiError {
+        self.json()
+    }
+
+    #[track_caller]
+    fn expect(self, status: StatusCode) -> Self {
+        assert_eq!(
+            self.status,
+            status,
+            "body: {}",
+            String::from_utf8_lossy(&self.body)
+        );
+        self
+    }
+}
+
+impl From<Response<bytes::Bytes>> for Resp {
+    fn from(r: Response<bytes::Bytes>) -> Self {
+        let (parts, body) = r.into_parts();
+        Resp {
+            status: parts.status,
+            headers: parts.headers,
+            body,
+        }
+    }
+}
+
+impl<'a> Client<'a> {
+    fn anon(api: &'a Api) -> Self {
+        Self {
+            api,
+            cookie: None,
+            csrf: true,
+        }
+    }
+
+    fn req(&self, method: &str, path: &str) -> warp::test::RequestBuilder {
+        let mut r = warp::test::request().method(method).path(path);
+        if let Some(c) = &self.cookie {
+            r = r.header("cookie", format!("sk_session={c}"));
+        }
+        if self.csrf && method != "GET" {
+            r = r.header("x-requested-with", "storykeep");
+        }
+        r
+    }
+
+    async fn send(&mut self, r: warp::test::RequestBuilder) -> Resp {
+        let resp: Resp = r.reply(self.api).await.into();
+        for v in resp.headers.get_all("set-cookie") {
+            let v = v.to_str().unwrap();
+            if let Some(rest) = v.strip_prefix("sk_session=") {
+                let token = rest.split(';').next().unwrap();
+                self.cookie = (!token.is_empty()).then(|| token.to_owned());
+            }
+        }
+        resp
+    }
+
+    async fn get(&mut self, path: &str) -> Resp {
+        let r = self.req("GET", path);
+        self.send(r).await
+    }
+
+    async fn post<T: Serialize>(&mut self, path: &str, body: &T) -> Resp {
+        let r = self.req("POST", path).json(body);
+        self.send(r).await
+    }
+
+    async fn patch<T: Serialize>(&mut self, path: &str, body: &T) -> Resp {
+        let r = self.req("PATCH", path).json(body);
+        self.send(r).await
+    }
+
+    async fn put<T: Serialize>(&mut self, path: &str, body: &T) -> Resp {
+        let r = self.req("PUT", path).json(body);
+        self.send(r).await
+    }
+
+    async fn empty(&mut self, method: &str, path: &str) -> Resp {
+        let r = self.req(method, path);
+        self.send(r).await
+    }
+
+    async fn register(api: &'a Api, prefix: &str, name: &str) -> (Self, Me) {
+        let mut c = Self::anon(api);
+        let me: Me = c
+            .post(
+                "/api/auth/register",
+                &json!({
+                    "username": format!("{prefix}_{name}"),
+                    "password": "correct horse",
+                    "display_name": name,
+                    "find_name": format!("{prefix} {name}"),
+                }),
+            )
+            .await
+            .expect(StatusCode::CREATED)
+            .json();
+        assert!(c.cookie.is_some());
+        (c, me)
+    }
+
+    async fn create_box(&mut self, name: &str) -> MemoryBox {
+        self.post("/api/boxes", &json!({ "name": name }))
+            .await
+            .expect(StatusCode::CREATED)
+            .json()
+    }
+
+    async fn upload(&mut self, filename: &str, data: &[u8]) -> Resp {
+        let boundary = "----storykeep-test-boundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(data);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let r = self
+            .req("POST", "/api/images")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body);
+        self.send(r).await
+    }
+}
+
+/// Connects `a` and `b` (a requests, b accepts).
+async fn connect(a: &mut Client<'_>, b: &mut Client<'_>, b_find: &str) -> Connection {
+    let req: Connection = a
+        .post("/api/connections", &json!({ "find_name": b_find }))
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    b.empty("POST", &format!("/api/connections/{}/accept", req.id))
+        .await
+        .expect(StatusCode::OK)
+        .json()
+}
+
+/// A valid 1x1 PNG.
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0x0f, 0x00, 0x00,
+    0x01, 0x01, 0x00, 0x05, 0x18, 0xd8, 0x4e, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+];
+
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn health_is_public() {
+    let api = setup_or_skip!();
+    let mut c = Client::anon(&api);
+    let r = c.get("/api/health").await.expect(StatusCode::OK);
+    assert_eq!(&r.body[..], b"ok");
+    let r = c
+        .get("/api/does-not-exist")
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    assert_eq!(r.error().code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn register_login_logout_me() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut c, me) = Client::register(&api, &p, "alice").await;
+    assert_eq!(me.username, format!("{p}_alice"));
+    assert_eq!(me.find_name, format!("{p} alice"));
+
+    // Cookie attributes.
+    let r = c.get("/api/me").await.expect(StatusCode::OK);
+    let set = r.headers["set-cookie"].to_str().unwrap();
+    assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax") && set.contains("Path=/"));
+    assert!(set.contains("Max-Age=2592000") && !set.contains("Secure"));
+    assert_eq!(r.json::<Me>(), me);
+
+    // Logout clears the session.
+    let old_cookie = c.cookie.clone();
+    let r = c
+        .empty("POST", "/api/auth/logout")
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    assert!(
+        r.headers["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    assert!(c.cookie.is_none());
+    c.cookie = old_cookie; // the old token must no longer work
+    let r = c.get("/api/me").await.expect(StatusCode::UNAUTHORIZED);
+    assert_eq!(r.error().code, ErrorCode::Unauthorized);
+
+    // Login is case-insensitive on username; wrong password and unknown user look the same.
+    let mut c = Client::anon(&api);
+    let bad = c
+        .post(
+            "/api/auth/login",
+            &json!({"username": format!("{p}_alice"), "password": "wrong password"}),
+        )
+        .await
+        .expect(StatusCode::UNAUTHORIZED)
+        .error();
+    let unknown = c
+        .post(
+            "/api/auth/login",
+            &json!({"username": format!("{p}_nobody"), "password": "wrong password"}),
+        )
+        .await
+        .expect(StatusCode::UNAUTHORIZED)
+        .error();
+    assert_eq!(bad, unknown);
+    let logged: Me = c
+        .post(
+            "/api/auth/login",
+            &json!({"username": format!("{p}_ALICE"), "password": "correct horse"}),
+        )
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(logged.id, me.id);
+    c.get("/api/me").await.expect(StatusCode::OK);
+
+    // PATCH /me trims.
+    let upd: Me = c
+        .patch("/api/me", &json!({"display_name": "  Alice A.  "}))
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(upd.display_name, "Alice A.");
+}
+
+#[tokio::test]
+async fn duplicate_username_and_find_name_conflict() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    Client::register(&api, &p, "bob").await;
+    let mut c = Client::anon(&api);
+    let r = c
+        .post(
+            "/api/auth/register",
+            &json!({
+                "username": format!("{p}_BOB"),
+                "password": "correct horse",
+                "display_name": "Bob 2",
+                "find_name": format!("{p} other"),
+            }),
+        )
+        .await
+        .expect(StatusCode::CONFLICT);
+    assert_eq!(r.error().code, ErrorCode::Conflict);
+    let r = c
+        .post(
+            "/api/auth/register",
+            &json!({
+                "username": format!("{p}_bob2"),
+                "password": "correct horse",
+                "display_name": "Bob 2",
+                "find_name": format!("{p} BOB"),
+            }),
+        )
+        .await
+        .expect(StatusCode::CONFLICT);
+    assert!(r.error().message.contains("find_name"));
+    // Validation.
+    c.post(
+        "/api/auth/register",
+        &json!({"username": "x", "password": "correct horse", "display_name": "x", "find_name": "xyz"}),
+    )
+    .await
+    .expect(StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn csrf_header_required() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let mut anon = Client::anon(&api);
+    anon.csrf = false;
+    let r = anon
+        .post(
+            "/api/auth/register",
+            &json!({"username": format!("{p}_eve"), "password": "correct horse",
+                    "display_name": "Eve", "find_name": format!("{p} eve")}),
+        )
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    assert_eq!(r.error().code, ErrorCode::Forbidden);
+
+    let (mut c, _) = Client::register(&api, &p, "carol").await;
+    c.csrf = false;
+    c.post("/api/boxes", &json!({"name": "nope"}))
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    // Wrong value is rejected too.
+    let r = c
+        .req("POST", "/api/boxes")
+        .header("x-requested-with", "XMLHttpRequest")
+        .json(&json!({"name": "nope"}));
+    c.send(r).await.expect(StatusCode::FORBIDDEN);
+    // GET doesn't need it.
+    c.get("/api/boxes").await.expect(StatusCode::OK);
+}
+
+#[tokio::test]
+async fn connections_request_accept_and_mutual() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut a, a_me) = Client::register(&api, &p, "anna").await;
+    let (mut b, b_me) = Client::register(&api, &p, "ben").await;
+    let (mut c, _) = Client::register(&api, &p, "cleo").await;
+
+    // Find by find_name (case-insensitive, exact).
+    let found: PublicUser = a
+        .get(&format!("/api/users/find?name={p}%20BEN"))
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(found.id, b_me.id);
+    a.get(&format!("/api/users/find?name={p}%20be"))
+        .await
+        .expect(StatusCode::NOT_FOUND);
+
+    // Self → 400, unknown → 404.
+    a.post(
+        "/api/connections",
+        &json!({"find_name": format!("{p} anna")}),
+    )
+    .await
+    .expect(StatusCode::BAD_REQUEST);
+    a.post(
+        "/api/connections",
+        &json!({"find_name": format!("{p} nobody")}),
+    )
+    .await
+    .expect(StatusCode::NOT_FOUND);
+
+    // a → b request.
+    let req: Connection = a
+        .post(
+            "/api/connections",
+            &json!({"find_name": format!("{p} Ben")}),
+        )
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    assert_eq!(req.status, ConnectionStatus::Pending);
+    assert!(req.outgoing);
+    assert_eq!(req.user.id, b_me.id);
+    // Duplicate → 409.
+    a.post(
+        "/api/connections",
+        &json!({"find_name": format!("{p} ben")}),
+    )
+    .await
+    .expect(StatusCode::CONFLICT);
+    // Requester can't accept; stranger can't see it.
+    a.empty("POST", &format!("/api/connections/{}/accept", req.id))
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    c.empty("POST", &format!("/api/connections/{}/accept", req.id))
+        .await
+        .expect(StatusCode::NOT_FOUND);
+
+    let b_list: Vec<Connection> = b
+        .get("/api/connections")
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(b_list.len(), 1);
+    assert!(!b_list[0].outgoing);
+    assert_eq!(b_list[0].user.id, a_me.id);
+
+    let acc: Connection = b
+        .empty("POST", &format!("/api/connections/{}/accept", req.id))
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(acc.status, ConnectionStatus::Accepted);
+    a.post(
+        "/api/connections",
+        &json!({"find_name": format!("{p} ben")}),
+    )
+    .await
+    .expect(StatusCode::CONFLICT);
+
+    // Mutual: c → a pending, then a → c auto-accepts.
+    c.post(
+        "/api/connections",
+        &json!({"find_name": format!("{p} anna")}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    let mutual: Connection = a
+        .post(
+            "/api/connections",
+            &json!({"find_name": format!("{p} cleo")}),
+        )
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    assert_eq!(mutual.status, ConnectionStatus::Accepted);
+    assert!(!mutual.outgoing);
+
+    let a_list: Vec<Connection> = a
+        .get("/api/connections")
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(a_list.len(), 2);
+    assert!(
+        a_list
+            .iter()
+            .all(|c| c.status == ConnectionStatus::Accepted)
+    );
+
+    // Delete from either side.
+    b.empty("DELETE", &format!("/api/connections/{}", req.id))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    let a_list: Vec<Connection> = a
+        .get("/api/connections")
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(a_list.len(), 1);
+}
+
+#[tokio::test]
+async fn box_crud_and_appearance_validation() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut a, a_me) = Client::register(&api, &p, "olga").await;
+    let (mut stranger, _) = Client::register(&api, &p, "sam").await;
+
+    let b: MemoryBox = a
+        .post(
+            "/api/boxes",
+            &json!({
+                "name": "  Summer 2025  ",
+                "style": "peaked",
+                "appearance": {"metallic": 0.9, "roughness": 0.2}
+            }),
+        )
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    assert_eq!(b.name, "Summer 2025");
+    assert_eq!(b.style, BoxStyle::Peaked);
+    assert_eq!(b.role, BoxRole::Owner);
+    assert_eq!(b.owner.id, a_me.id);
+    assert_eq!(b.appearance.metallic, 0.9);
+    assert_eq!(b.item_count, 0);
+
+    // Invalid appearance / name / style.
+    let r = a
+        .post(
+            "/api/boxes",
+            &json!({"name": "bad", "appearance": {"roughness": 0.0}}),
+        )
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+    assert!(r.error().message.contains("roughness"));
+    a.post("/api/boxes", &json!({"name": "   "}))
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+    a.post("/api/boxes", &json!({"name": "x", "style": "pyramid"}))
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+    a.post("/api/boxes", &json!({"name": "x".repeat(81)}))
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+    a.patch(
+        &format!("/api/boxes/{}", b.id),
+        &json!({"appearance": {"metallic": 2.0}}),
+    )
+    .await
+    .expect(StatusCode::BAD_REQUEST);
+
+    // Update.
+    let upd: MemoryBox = a
+        .patch(
+            &format!("/api/boxes/{}", b.id),
+            &json!({"name": "Renamed", "style": "chest"}),
+        )
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(upd.name, "Renamed");
+    assert_eq!(upd.style, BoxStyle::Chest);
+    assert_eq!(upd.appearance, b.appearance);
+    assert!(upd.updated_at >= b.updated_at);
+
+    let list: Vec<MemoryBox> = a.get("/api/boxes").await.expect(StatusCode::OK).json();
+    assert_eq!(list.len(), 1);
+    let detail: BoxDetail = a
+        .get(&format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(detail.memory_box.name, "Renamed");
+    assert!(detail.items.is_empty());
+
+    // Stranger sees nothing (404, not 403).
+    stranger
+        .get(&format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    stranger
+        .patch(&format!("/api/boxes/{}", b.id), &json!({"name": "pwn"}))
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    stranger
+        .empty("DELETE", &format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::NOT_FOUND);
+
+    // Delete.
+    a.empty("DELETE", &format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    a.get(&format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn sharing_requires_connection_and_viewer_permissions() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut owner, owner_me) = Client::register(&api, &p, "olivia").await;
+    let (mut friend, friend_me) = Client::register(&api, &p, "fred").await;
+
+    let b = owner.create_box("Shared box").await;
+    let share_url = format!("/api/boxes/{}/shares/{}", b.id, friend_me.id);
+
+    // Not connected yet → 403; pending isn't enough either.
+    let r = owner
+        .empty("PUT", &share_url)
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    assert_eq!(r.error().code, ErrorCode::Forbidden);
+    let pending: Connection = owner
+        .post(
+            "/api/connections",
+            &json!({"find_name": format!("{p} fred")}),
+        )
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    owner
+        .empty("PUT", &share_url)
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    friend
+        .empty("POST", &format!("/api/connections/{}/accept", pending.id))
+        .await
+        .expect(StatusCode::OK);
+
+    owner
+        .empty("PUT", &share_url)
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    owner
+        .empty("PUT", &share_url)
+        .await
+        .expect(StatusCode::NO_CONTENT); // idempotent
+
+    let detail: BoxDetail = owner
+        .get(&format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(
+        detail.shared_with,
+        vec![PublicUser {
+            id: friend_me.id,
+            display_name: "fred".into()
+        }]
+    );
+
+    // Friend sees it as viewer.
+    let list: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(StatusCode::OK).json();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].role, BoxRole::Viewer);
+    // There is no visiting other people's rooms.
+    friend
+        .get(&format!("/api/users/{}/boxes", owner_me.id))
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    let fd: BoxDetail = friend
+        .get(&format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert!(fd.shared_with.is_empty(), "only filled for the owner");
+
+    // Viewer can't edit/delete/share the box.
+    friend
+        .patch(
+            &format!("/api/boxes/{}", b.id),
+            &json!({"name": "mine now"}),
+        )
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    friend
+        .empty("DELETE", &format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    friend
+        .empty("PUT", &share_url)
+        .await
+        .expect(StatusCode::FORBIDDEN);
+
+    // Viewer can add items and edit their own.
+    let item: storykeep_shared::BoxItem = friend
+        .post(
+            &format!("/api/boxes/{}/items", b.id),
+            &json!({"kind": "note", "title": " Hi ", "body": "from fred"}),
+        )
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    assert_eq!(item.author.id, friend_me.id);
+    assert_eq!(
+        item.content,
+        ItemContent::Note {
+            title: "Hi".into(),
+            body: "from fred".into()
+        }
+    );
+    let upd: storykeep_shared::BoxItem = friend
+        .patch(
+            &format!("/api/boxes/{}/items/{}", b.id, item.id),
+            &json!({"body": "edited"}),
+        )
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert!(matches!(upd.content, ItemContent::Note { ref body, .. } if body == "edited"));
+
+    // Viewer can't edit the owner's item; owner can edit the viewer's item.
+    let owner_item: storykeep_shared::BoxItem = owner
+        .post(
+            &format!("/api/boxes/{}/items", b.id),
+            &json!({"kind": "note", "title": "Owner note", "body": ""}),
+        )
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    friend
+        .patch(
+            &format!("/api/boxes/{}/items/{}", b.id, owner_item.id),
+            &json!({"title": "hacked"}),
+        )
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    friend
+        .empty(
+            "DELETE",
+            &format!("/api/boxes/{}/items/{}", b.id, owner_item.id),
+        )
+        .await
+        .expect(StatusCode::FORBIDDEN);
+
+    // ... but anyone in the box can move any item (a shared box is one box).
+    assert_eq!(owner_item.transform, None);
+    let moved: storykeep_shared::BoxItem = friend
+        .put(
+            &format!("/api/boxes/{}/items/{}/transform", b.id, owner_item.id),
+            &json!({"x": 0.25, "y": -0.1, "rotation": 0.5, "scale": 1.5, "layer": 3}),
+        )
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(
+        moved.transform,
+        Some(storykeep_shared::ItemTransform {
+            x: 0.25,
+            y: -0.1,
+            rotation: 0.5,
+            scale: 1.5,
+            layer: 3,
+            surface: storykeep_shared::ItemSurface::Floor,
+        })
+    );
+    // Walls and the lid hold things too.
+    let hung: storykeep_shared::BoxItem = friend
+        .put(
+            &format!("/api/boxes/{}/items/{}/transform", b.id, owner_item.id),
+            &json!({"x": 0.1, "y": 0.0, "rotation": 0.0, "scale": 1.0, "layer": 4,
+                    "surface": "back"}),
+        )
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(
+        hung.transform.map(|t| t.surface),
+        Some(storykeep_shared::ItemSurface::Back)
+    );
+    // Things on top of the lid come with the box itself (they show while it is shut).
+    let list: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(StatusCode::OK).json();
+    assert!(list[0].on_lid.is_empty());
+    friend
+        .put(
+            &format!("/api/boxes/{}/items/{}/transform", b.id, owner_item.id),
+            &json!({"x": 0.0, "y": 0.0, "rotation": 0.0, "scale": 1.0, "layer": 5,
+                    "surface": "lid_top"}),
+        )
+        .await
+        .expect(StatusCode::OK);
+    let list: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(StatusCode::OK).json();
+    assert_eq!(
+        list[0].on_lid.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![owner_item.id]
+    );
+    friend
+        .put(
+            &format!("/api/boxes/{}/items/{}/transform", b.id, owner_item.id),
+            &json!({"x": 2.0, "y": 0.0, "rotation": 0.0, "scale": 1.0, "layer": 0}),
+        )
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+    // Items can be created already placed.
+    let placed: storykeep_shared::BoxItem = owner
+        .post(
+            &format!("/api/boxes/{}/items", b.id),
+            &json!({"kind": "note", "title": "Placed", "body": "",
+                    "transform": {"x": -0.2, "y": 0.2, "rotation": 0.0, "scale": 1.0, "layer": 1}}),
+        )
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    assert_eq!(placed.transform.map(|t| t.layer), Some(1));
+    owner
+        .empty("DELETE", &format!("/api/boxes/{}/items/{}", b.id, item.id))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+
+    // The viewer can take the box off their own table, but not unshare it from others.
+    friend
+        .empty(
+            "DELETE",
+            &format!("/api/boxes/{}/shares/{}", b.id, owner_me.id),
+        )
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    friend
+        .empty("DELETE", &share_url)
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    friend
+        .get(&format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    let list: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(StatusCode::OK).json();
+    assert!(list.is_empty());
+    let detail: BoxDetail = owner
+        .get(&format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert!(detail.shared_with.is_empty());
+    // Once gone, they can't do it again (404); the owner can share it again.
+    friend
+        .empty("DELETE", &share_url)
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    owner
+        .empty("PUT", &share_url)
+        .await
+        .expect(StatusCode::NO_CONTENT);
+
+    // Deleting the connection removes the share.
+    friend
+        .empty("DELETE", &format!("/api/connections/{}", pending.id))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    friend
+        .get(&format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    let list: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(StatusCode::OK).json();
+    assert!(list.is_empty());
+}
+
+#[tokio::test]
+async fn image_upload_fetch_and_permissions() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut owner, _) = Client::register(&api, &p, "iris").await;
+    let (mut friend, friend_me) = Client::register(&api, &p, "felix").await;
+    let (mut stranger, _) = Client::register(&api, &p, "steve").await;
+    connect(&mut owner, &mut friend, &format!("{p} felix")).await;
+
+    // Upload (the filename/part content-type lie; type is sniffed).
+    let info: ImageInfo = owner
+        .upload("photo.jpg", TINY_PNG)
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    assert_eq!(info.content_type, "image/png");
+    assert_eq!(info.size_bytes, TINY_PNG.len() as i64);
+    assert_eq!((info.width, info.height), (Some(1), Some(1)));
+    assert_eq!(info.url, format!("/api/images/{}", info.id));
+
+    // Non-image → 415; anonymous → 401; no CSRF → 403.
+    let r = owner
+        .upload("x.png", b"definitely not an image")
+        .await
+        .expect(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(r.error().code, ErrorCode::UnsupportedMediaType);
+    Client::anon(&api)
+        .upload("x.png", TINY_PNG)
+        .await
+        .expect(StatusCode::UNAUTHORIZED);
+    owner.csrf = false;
+    owner
+        .upload("x.png", TINY_PNG)
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    owner.csrf = true;
+
+    // Uploader can fetch it.
+    let r = owner.get(&info.url).await.expect(StatusCode::OK);
+    assert_eq!(&r.body[..], TINY_PNG);
+    assert_eq!(r.headers["content-type"], "image/png");
+    assert_eq!(
+        r.headers["cache-control"],
+        "private, max-age=31536000, immutable"
+    );
+
+    // Nobody else can, until it's in a box they can see.
+    friend.get(&info.url).await.expect(StatusCode::NOT_FOUND);
+    stranger.get(&info.url).await.expect(StatusCode::NOT_FOUND);
+
+    let b = owner.create_box("Photos").await;
+    // Others can't attach my image.
+    let fb = friend.create_box("Friend's").await;
+    friend
+        .post(
+            &format!("/api/boxes/{}/items", fb.id),
+            &json!({"kind": "image", "image_id": info.id}),
+        )
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+
+    let item: storykeep_shared::BoxItem = owner
+        .post(
+            &format!("/api/boxes/{}/items", b.id),
+            &json!({"kind": "image", "image_id": info.id, "caption": " beach "}),
+        )
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    match &item.content {
+        ItemContent::Image { image, caption } => {
+            assert_eq!(image, &info);
+            assert_eq!(caption, "beach");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    owner
+        .empty(
+            "PUT",
+            &format!("/api/boxes/{}/shares/{}", b.id, friend_me.id),
+        )
+        .await
+        .expect(StatusCode::NO_CONTENT);
+
+    let r = friend.get(&info.url).await.expect(StatusCode::OK);
+    assert_eq!(&r.body[..], TINY_PNG);
+    stranger.get(&info.url).await.expect(StatusCode::NOT_FOUND);
+    Client::anon(&api)
+        .get(&info.url)
+        .await
+        .expect(StatusCode::UNAUTHORIZED);
+
+    let detail: BoxDetail = friend
+        .get(&format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(detail.items.len(), 1);
+    assert_eq!(detail.memory_box.item_count, 1);
+
+    // Caption update.
+    let upd: storykeep_shared::BoxItem = owner
+        .patch(
+            &format!("/api/boxes/{}/items/{}", b.id, item.id),
+            &json!({"caption": "sunset", "title": "ignored"}),
+        )
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert!(matches!(upd.content, ItemContent::Image { ref caption, .. } if caption == "sunset"));
+
+    // Unsharing revokes image access.
+    owner
+        .empty(
+            "DELETE",
+            &format!("/api/boxes/{}/shares/{}", b.id, friend_me.id),
+        )
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    friend.get(&info.url).await.expect(StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn oversized_upload_is_rejected() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut c, _) = Client::register(&api, &p, "big").await;
+    let mut data = TINY_PNG.to_vec();
+    data.resize(storykeep_shared::MAX_IMAGE_BYTES + 1, 0);
+    let r = c
+        .upload("big.png", &data)
+        .await
+        .expect(StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(r.error().code, ErrorCode::PayloadTooLarge);
+}
+
+#[tokio::test]
+async fn bad_json_and_unknown_ids() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut c, _) = Client::register(&api, &p, "dora").await;
+    let r = c.req("POST", "/api/boxes").body("{not json");
+    let r = c.send(r).await.expect(StatusCode::BAD_REQUEST);
+    assert_eq!(r.error().code, ErrorCode::BadRequest);
+    c.get(&format!("/api/boxes/{}", Uuid::new_v4()))
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    c.get("/api/boxes/not-a-uuid")
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    let v: Value = c
+        .get(&format!("/api/images/{}", Uuid::new_v4()))
+        .await
+        .expect(StatusCode::NOT_FOUND)
+        .json();
+    assert_eq!(v["code"], "not_found");
+}
+
+#[tokio::test]
+async fn placement_is_per_user() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut owner, _) = Client::register(&api, &p, "pia").await;
+    let (mut friend, friend_me) = Client::register(&api, &p, "pete").await;
+    let (mut stranger, _) = Client::register(&api, &p, "sam").await;
+    connect(&mut owner, &mut friend, &format!("{p} pete")).await;
+
+    let b = owner.create_box("Movable").await;
+    assert_eq!(b.placement, None);
+    let url = format!("/api/boxes/{}/placement", b.id);
+    let spot = json!({"x": 1.5, "z": -2.0, "rotation": 0.75});
+
+    owner.put(&url, &spot).await.expect(StatusCode::NO_CONTENT);
+    let mine: MemoryBox = owner
+        .get(&format!("/api/boxes/{}", b.id))
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    let placed = mine.placement.expect("placed");
+    assert_eq!((placed.x, placed.z, placed.rotation), (1.5, -2.0, 0.75));
+
+    // Invalid placements and boxes you can't see.
+    owner
+        .put(&url, &json!({"x": 1000.0, "z": 0.0, "rotation": 0.0}))
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+    stranger
+        .put(&url, &spot)
+        .await
+        .expect(StatusCode::NOT_FOUND);
+
+    // A viewer arranges their own table without moving the box on the owner's.
+    owner
+        .empty(
+            "PUT",
+            &format!("/api/boxes/{}/shares/{}", b.id, friend_me.id),
+        )
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    let theirs: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(StatusCode::OK).json();
+    assert_eq!(theirs[0].placement, None);
+    friend
+        .put(&url, &json!({"x": -3.0, "z": 0.5, "rotation": 0.0}))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    let theirs: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(StatusCode::OK).json();
+    assert_eq!(theirs[0].placement.map(|p| p.x), Some(-3.0));
+    let mine: Vec<MemoryBox> = owner.get("/api/boxes").await.expect(StatusCode::OK).json();
+    assert_eq!(mine[0].placement.map(|p| p.x), Some(1.5));
+
+    // Back to automatic layout.
+    owner
+        .empty("DELETE", &url)
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    let mine: Vec<MemoryBox> = owner.get("/api/boxes").await.expect(StatusCode::OK).json();
+    assert_eq!(mine[0].placement, None);
+}
+
+/// Next event on a socket (fails after a few seconds without one).
+async fn next_event(ws: &mut warp::test::WsClient) -> ServerEvent {
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.recv())
+        .await
+        .expect("no event within 5 s")
+        .expect("socket closed");
+    serde_json::from_str(msg.to_str().expect("text frame")).expect("event json")
+}
+
+#[tokio::test]
+async fn live_events_reach_the_other_side_but_not_the_sender() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut alice, _) = Client::register(&api, &p, "alice").await;
+    let (mut bob, bob_me) = Client::register(&api, &p, "bob").await;
+
+    // No ticket, no socket; a ticket opens one socket only.
+    assert!(
+        warp::test::ws()
+            .path("/api/events/socket?ticket=nope")
+            .handshake(api.clone())
+            .await
+            .is_err()
+    );
+    let ticket: EventTicket = alice
+        .empty("POST", "/api/events/ticket")
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    let path = format!("/api/events/socket?ticket={}", ticket.ticket);
+    let mut ws = warp::test::ws()
+        .path(&path)
+        .handshake(api.clone())
+        .await
+        .expect("handshake");
+    assert!(
+        warp::test::ws()
+            .path(&path)
+            .handshake(api.clone())
+            .await
+            .is_err()
+    );
+    let ServerEvent::Hello { client_id } = next_event(&mut ws).await else {
+        panic!("expected hello first");
+    };
+
+    // Bob asks: Alice hears of it.
+    let req: Connection = bob
+        .post(
+            "/api/connections",
+            &json!({ "find_name": format!("{p} alice") }),
+        )
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    assert_eq!(next_event(&mut ws).await, ServerEvent::Connections);
+
+    // Alice accepts from this socket's tab: not echoed back to it.
+    let r = alice
+        .req("POST", &format!("/api/connections/{}/accept", req.id))
+        .header(CLIENT_ID_HEADER, client_id.to_string());
+    alice.send(r).await.expect(StatusCode::OK);
+
+    // Bob shares a box: it comes onto Alice's table (the next event, so the accept
+    // above wasn't echoed).
+    let b = bob.create_box("Shared").await;
+    let me: Me = alice.get("/api/me").await.expect(StatusCode::OK).json();
+    bob.empty("PUT", &format!("/api/boxes/{}/shares/{}", b.id, me.id))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    assert_eq!(next_event(&mut ws).await, ServerEvent::Boxes);
+
+    // What Bob puts in it and how he restyles it show up live.
+    let item: BoxItem = bob
+        .post(
+            &format!("/api/boxes/{}/items", b.id),
+            &json!({ "kind": "note", "title": "Hi", "body": "" }),
+        )
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    assert_eq!(
+        next_event(&mut ws).await,
+        ServerEvent::ItemCreated { item: item.clone() }
+    );
+    bob.patch(
+        &format!("/api/boxes/{}", b.id),
+        &json!({ "name": "Renamed" }),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let ServerEvent::BoxUpdated { memory_box } = next_event(&mut ws).await else {
+        panic!("expected the box update");
+    };
+    assert_eq!(memory_box.name, "Renamed");
+    assert_eq!(memory_box.owner.id, bob_me.id);
+
+    // Logging out closes the socket.
+    alice
+        .empty("POST", "/api/auth/logout")
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), ws.recv())
+        .await
+        .expect("socket still open after logout");
+    assert!(closed.is_err() || closed.is_ok_and(|m| m.is_close()));
+}

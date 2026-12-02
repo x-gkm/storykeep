@@ -1,0 +1,463 @@
+//! `/api/boxes`, `/api/users/{id}/boxes` and box sharing.
+
+use chrono::{DateTime, Utc};
+use sqlx::{PgExecutor, PgPool, types::Json};
+use storykeep_shared::{
+    Appearance, BoxDetail, BoxPlacement, BoxRole, BoxStyle, CreateBoxRequest, MemoryBox,
+    PublicUser, ServerEvent, UpdateBoxRequest,
+};
+use uuid::Uuid;
+use warp::{Filter, filters::BoxedFilter, http::StatusCode, reply::Response};
+
+use super::{
+    connections::are_connected, items, json, json_body, json_status, no_content, run, with_state,
+};
+use crate::{
+    auth::{Session, auth, csrf},
+    error::{AppError, AppResult},
+    state::AppState,
+    validate,
+};
+
+struct BoxRow {
+    id: Uuid,
+    owner_id: Uuid,
+    owner_display_name: String,
+    name: String,
+    style: String,
+    appearance: Json<Appearance>,
+    item_count: i64,
+    placement: Option<Json<BoxPlacement>>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl BoxRow {
+    fn into_api(self, me: Uuid) -> AppResult<MemoryBox> {
+        let style = BoxStyle::parse(&self.style).ok_or_else(|| {
+            AppError::Internal(anyhow::anyhow!(
+                "bad style {:?} in box {}",
+                self.style,
+                self.id
+            ))
+        })?;
+        Ok(MemoryBox {
+            id: self.id,
+            owner: PublicUser {
+                id: self.owner_id,
+                display_name: self.owner_display_name,
+            },
+            name: self.name,
+            style,
+            appearance: self.appearance.0,
+            role: if self.owner_id == me {
+                BoxRole::Owner
+            } else {
+                BoxRole::Viewer
+            },
+            item_count: self.item_count,
+            placement: self.placement.map(|p| p.0),
+            on_lid: Vec::new(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+/// Loads a box visible to `me` (owned or shared), else 404.
+pub async fn load_visible(db: &PgPool, id: Uuid, me: Uuid) -> AppResult<MemoryBox> {
+    let mut b = sqlx::query_as!(
+        BoxRow,
+        r#"SELECT b.id, b.owner_id, u.display_name AS owner_display_name, b.name, b.style,
+                  b.appearance AS "appearance: Json<Appearance>",
+                  (SELECT count(*) FROM box_items i WHERE i.box_id = b.id) AS "item_count!",
+                  p.placement AS "placement?: Json<BoxPlacement>",
+                  b.created_at, b.updated_at
+           FROM memory_boxes b JOIN users u ON u.id = b.owner_id
+           LEFT JOIN box_placements p ON p.box_id = b.id AND p.user_id = $2
+           WHERE b.id = $1
+             AND (b.owner_id = $2
+                  OR EXISTS (SELECT 1 FROM box_shares s WHERE s.box_id = b.id AND s.user_id = $2))"#,
+        id,
+        me
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or(AppError::NotFound)?
+    .into_api(me)?;
+    b.on_lid = items::load_on_lids(db, &[id])
+        .await?
+        .remove(&id)
+        .unwrap_or_default();
+    Ok(b)
+}
+
+/// The caller's role for a box, or 404 if they can't see it.
+pub async fn role(db: impl PgExecutor<'_>, id: Uuid, me: Uuid) -> AppResult<BoxRole> {
+    let owner = sqlx::query_scalar!(
+        r#"SELECT b.owner_id FROM memory_boxes b
+           WHERE b.id = $1
+             AND (b.owner_id = $2
+                  OR EXISTS (SELECT 1 FROM box_shares s WHERE s.box_id = b.id AND s.user_id = $2))"#,
+        id,
+        me
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    Ok(if owner == me {
+        BoxRole::Owner
+    } else {
+        BoxRole::Viewer
+    })
+}
+
+/// Everybody the box is on the table of: its owner and the users it is shared with.
+pub async fn members(db: impl PgExecutor<'_>, id: Uuid) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT owner_id AS "user_id!" FROM memory_boxes WHERE id = $1
+           UNION
+           SELECT user_id AS "user_id!" FROM box_shares WHERE box_id = $1"#,
+        id
+    )
+    .fetch_all(db)
+    .await?)
+}
+
+/// 404 if invisible, 403 if only a viewer.
+async fn require_owner(db: impl PgExecutor<'_>, id: Uuid, me: Uuid) -> AppResult<()> {
+    match role(db, id, me).await? {
+        BoxRole::Owner => Ok(()),
+        BoxRole::Viewer => Err(AppError::forbidden("only the box owner can do this")),
+    }
+}
+
+pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
+    let list = warp::path!("boxes")
+        .and(warp::get())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|s, sess| run(list(s, sess)));
+
+    let create = warp::path!("boxes")
+        .and(warp::post())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and(json_body())
+        .and_then(|s, sess, body| run(create(s, sess, body)));
+
+    let get = warp::path!("boxes" / Uuid)
+        .and(warp::get())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|id, s, sess| run(detail(s, sess, id)));
+
+    let update = warp::path!("boxes" / Uuid)
+        .and(warp::patch())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and(json_body())
+        .and_then(|id, s, sess, body| run(update(s, sess, id, body)));
+
+    let delete = warp::path!("boxes" / Uuid)
+        .and(warp::delete())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|id, s, sess| run(delete(s, sess, id)));
+
+    let share = warp::path!("boxes" / Uuid / "shares" / Uuid)
+        .and(warp::put())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|id, uid, s, sess| run(share(s, sess, id, uid)));
+
+    let unshare = warp::path!("boxes" / Uuid / "shares" / Uuid)
+        .and(warp::delete())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|id, uid, s, sess| run(unshare(s, sess, id, uid)));
+
+    let place = warp::path!("boxes" / Uuid / "placement")
+        .and(warp::put())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and(json_body())
+        .and_then(|id, s, sess, body| run(place(s, sess, id, body)));
+
+    let unplace = warp::path!("boxes" / Uuid / "placement")
+        .and(warp::delete())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state))
+        .and_then(|id, s, sess| run(unplace(s, sess, id)));
+
+    list.or(create)
+        .unify()
+        .or(get)
+        .unify()
+        .or(update)
+        .unify()
+        .or(delete)
+        .unify()
+        .or(share)
+        .unify()
+        .or(unshare)
+        .unify()
+        .or(place)
+        .unify()
+        .or(unplace)
+        .unify()
+        .boxed()
+}
+
+async fn list(state: AppState, sess: Session) -> AppResult<Response> {
+    let me = sess.user_id;
+    let rows = sqlx::query_as!(
+        BoxRow,
+        r#"SELECT b.id, b.owner_id, u.display_name AS owner_display_name, b.name, b.style,
+                  b.appearance AS "appearance: Json<Appearance>",
+                  (SELECT count(*) FROM box_items i WHERE i.box_id = b.id) AS "item_count!",
+                  p.placement AS "placement?: Json<BoxPlacement>",
+                  b.created_at, b.updated_at
+           FROM memory_boxes b JOIN users u ON u.id = b.owner_id
+           LEFT JOIN box_placements p ON p.box_id = b.id AND p.user_id = $1
+           WHERE b.owner_id = $1
+              OR EXISTS (SELECT 1 FROM box_shares s WHERE s.box_id = b.id AND s.user_id = $1)
+           ORDER BY b.created_at, b.id"#,
+        me
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut boxes = rows
+        .into_iter()
+        .map(|r| r.into_api(me))
+        .collect::<AppResult<Vec<_>>>()?;
+    let ids: Vec<Uuid> = boxes.iter().map(|b| b.id).collect();
+    let mut on_lids = items::load_on_lids(&state.db, &ids).await?;
+    for b in &mut boxes {
+        b.on_lid = on_lids.remove(&b.id).unwrap_or_default();
+    }
+    Ok(json(&boxes))
+}
+
+async fn create(state: AppState, sess: Session, req: CreateBoxRequest) -> AppResult<Response> {
+    let name = validate::box_name(&req.name)?;
+    validate::appearance(&req.appearance)?;
+    let id = Uuid::new_v4();
+    sqlx::query!(
+        r#"INSERT INTO memory_boxes (id, owner_id, name, style, appearance)
+           VALUES ($1, $2, $3, $4, $5)"#,
+        id,
+        sess.user_id,
+        name,
+        req.style.as_str(),
+        Json(&req.appearance) as _,
+    )
+    .execute(&state.db)
+    .await?;
+    let b = load_visible(&state.db, id, sess.user_id).await?;
+    // My other tabs.
+    state
+        .events
+        .publish([sess.user_id], &ServerEvent::Boxes, sess.client);
+    Ok(json_status(&b, StatusCode::CREATED))
+}
+
+async fn detail(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
+    let me = sess.user_id;
+    let memory_box = load_visible(&state.db, id, me).await?;
+    let items = items::load_for_box(&state.db, id).await?;
+    let shared_with = if memory_box.role == BoxRole::Owner {
+        sqlx::query_as!(
+            PublicUser,
+            r#"SELECT u.id, u.display_name FROM box_shares s JOIN users u ON u.id = s.user_id
+               WHERE s.box_id = $1 ORDER BY s.created_at, u.id"#,
+            id
+        )
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        Vec::new()
+    };
+    Ok(json(&BoxDetail {
+        memory_box,
+        items,
+        shared_with,
+    }))
+}
+
+async fn update(
+    state: AppState,
+    sess: Session,
+    id: Uuid,
+    req: UpdateBoxRequest,
+) -> AppResult<Response> {
+    let me = sess.user_id;
+    require_owner(&state.db, id, me).await?;
+    let name = req.name.as_deref().map(validate::box_name).transpose()?;
+    if let Some(a) = &req.appearance {
+        validate::appearance(a)?;
+    }
+    sqlx::query!(
+        r#"UPDATE memory_boxes SET
+             name = COALESCE($2, name),
+             style = COALESCE($3, style),
+             appearance = COALESCE($4, appearance),
+             updated_at = now()
+           WHERE id = $1 AND owner_id = $5"#,
+        id,
+        name,
+        req.style.map(|s| s.as_str()),
+        req.appearance.as_ref().map(Json) as _,
+        me
+    )
+    .execute(&state.db)
+    .await?;
+    let memory_box = load_visible(&state.db, id, me).await?;
+    state.events.publish(
+        members(&state.db, id).await?,
+        &ServerEvent::BoxUpdated {
+            memory_box: memory_box.clone(),
+        },
+        sess.client,
+    );
+    Ok(json(&memory_box))
+}
+
+async fn delete(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
+    let me = sess.user_id;
+    require_owner(&state.db, id, me).await?;
+    let members = members(&state.db, id).await?;
+    sqlx::query!(
+        "DELETE FROM memory_boxes WHERE id = $1 AND owner_id = $2",
+        id,
+        me
+    )
+    .execute(&state.db)
+    .await?;
+    state
+        .events
+        .publish(members, &ServerEvent::Boxes, sess.client);
+    Ok(no_content())
+}
+
+async fn share(state: AppState, sess: Session, id: Uuid, user: Uuid) -> AppResult<Response> {
+    let me = sess.user_id;
+    require_owner(&state.db, id, me).await?;
+    if user == me {
+        return Err(AppError::bad_request("you already own this box"));
+    }
+    if !are_connected(&state.db, me, user).await? {
+        return Err(AppError::forbidden(
+            "boxes can only be shared with accepted connections",
+        ));
+    }
+    sqlx::query!(
+        r#"INSERT INTO box_shares (box_id, user_id) VALUES ($1, $2)
+           ON CONFLICT (box_id, user_id) DO NOTHING"#,
+        id,
+        user
+    )
+    .execute(&state.db)
+    .await?;
+    publish_share_change(&state, &sess, id, user);
+    Ok(no_content())
+}
+
+/// The owner takes the box off someone's table, or someone it is shared with takes it off
+/// their own (`user` = themselves).
+async fn unshare(state: AppState, sess: Session, id: Uuid, user: Uuid) -> AppResult<Response> {
+    let me = sess.user_id;
+    // When I leave a box shared with me, its owner is told (the box itself stays theirs).
+    let leaving_owner = match role(&state.db, id, me).await? {
+        BoxRole::Owner => None,
+        BoxRole::Viewer if user == me => Some(load_visible(&state.db, id, me).await?.owner.id),
+        BoxRole::Viewer => return Err(AppError::forbidden("only the box owner can do this")),
+    };
+    let mut tx = state.db.begin().await?;
+    sqlx::query!(
+        "DELETE FROM box_shares WHERE box_id = $1 AND user_id = $2",
+        id,
+        user
+    )
+    .execute(&mut *tx)
+    .await?;
+    // The box left their table, and so did its spot on it.
+    sqlx::query!(
+        "DELETE FROM box_placements WHERE box_id = $1 AND user_id = $2",
+        id,
+        user
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    match leaving_owner {
+        // Gone from my table (my other tabs); the owner's list of who has it changed.
+        Some(owner) => {
+            state.events.publish([me], &ServerEvent::Boxes, sess.client);
+            state
+                .events
+                .publish([owner], &ServerEvent::BoxShares { box_id: id }, None);
+        }
+        None => publish_share_change(&state, &sess, id, user),
+    }
+    Ok(no_content())
+}
+
+/// The box came onto or left `user`'s table; my other tabs show who it is shared with.
+fn publish_share_change(state: &AppState, sess: &Session, box_id: Uuid, user: Uuid) {
+    state.events.publish([user], &ServerEvent::Boxes, None);
+    state.events.publish(
+        [sess.user_id],
+        &ServerEvent::BoxShares { box_id },
+        sess.client,
+    );
+}
+
+/// Puts a box somewhere on the caller's own table (owner or viewer).
+async fn place(
+    state: AppState,
+    sess: Session,
+    id: Uuid,
+    placement: BoxPlacement,
+) -> AppResult<Response> {
+    role(&state.db, id, sess.user_id).await?;
+    validate::placement(&placement)?;
+    sqlx::query!(
+        r#"INSERT INTO box_placements (box_id, user_id, placement) VALUES ($1, $2, $3)
+           ON CONFLICT (box_id, user_id)
+           DO UPDATE SET placement = EXCLUDED.placement, updated_at = now()"#,
+        id,
+        sess.user_id,
+        Json(&placement) as _,
+    )
+    .execute(&state.db)
+    .await?;
+    // My table only: my other tabs.
+    state
+        .events
+        .publish([sess.user_id], &ServerEvent::Boxes, sess.client);
+    Ok(no_content())
+}
+
+/// Lets the client lay the box out automatically again.
+async fn unplace(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
+    role(&state.db, id, sess.user_id).await?;
+    sqlx::query!(
+        "DELETE FROM box_placements WHERE box_id = $1 AND user_id = $2",
+        id,
+        sess.user_id
+    )
+    .execute(&state.db)
+    .await?;
+    state
+        .events
+        .publish([sess.user_id], &ServerEvent::Boxes, sess.client);
+    Ok(no_content())
+}

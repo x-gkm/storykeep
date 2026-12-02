@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO box_items (id, box_id, author_id, kind, image_id, caption, transform)\n                   VALUES ($1, $2, $3, 'image', $4, $5, $6)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a37f435d957544b1493e2ee626aabc839df5e52e1c9350cdcb8d1b236fe41ac2"
+}

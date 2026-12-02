@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO connections (id, requester_id, addressee_id, status)\n                   VALUES ($1, $2, $3, 'pending')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1df479e33a8beff410a3d02c25723261af68e4dcfd3e997085497dc7a6370e25"
+}

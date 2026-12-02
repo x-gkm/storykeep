@@ -1,0 +1,202 @@
+//! `/api/images`: upload (multipart) and fetch image bytes.
+
+use std::time::Duration;
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use futures_util::TryStreamExt;
+use storykeep_shared::{ALLOWED_IMAGE_TYPES, ImageInfo, MAX_IMAGE_BYTES};
+use uuid::Uuid;
+use warp::{
+    Filter,
+    filters::{BoxedFilter, multipart::FormData},
+    http::{HeaderValue, StatusCode, header},
+    reply::Response,
+};
+
+use super::{json_status, run, with_state};
+use crate::{
+    auth::{Session, auth, csrf},
+    error::{AppError, AppResult},
+    state::AppState,
+};
+
+/// Allowance for multipart boundaries/headers on top of the file itself.
+const MULTIPART_OVERHEAD: u64 = 64 * 1024;
+
+pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
+    let upload = warp::path!("images")
+        .and(warp::post())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and(warp::multipart::form().max_length(MAX_IMAGE_BYTES as u64 + MULTIPART_OVERHEAD))
+        .and_then(|s, sess, form| run(upload(s, sess, form)));
+
+    let get = warp::path!("images" / Uuid)
+        .and(warp::get())
+        .and(with_state(state.clone()))
+        .and(auth(state))
+        .and_then(|id, s, sess| run(get(s, sess, id)));
+
+    upload.or(get).unify().boxed()
+}
+
+/// Reads the `file` field, enforcing `MAX_IMAGE_BYTES`.
+async fn read_file_field(mut form: FormData) -> AppResult<Bytes> {
+    let bad = |e: warp::Error| AppError::bad_request(format!("invalid multipart body: {e}"));
+    while let Some(part) = form.try_next().await.map_err(bad)? {
+        if part.name() != "file" {
+            continue;
+        }
+        let mut buf = BytesMut::new();
+        let stream = part.stream();
+        futures_util::pin_mut!(stream);
+        while let Some(mut chunk) = stream.try_next().await.map_err(bad)? {
+            if buf.len() + chunk.remaining() > MAX_IMAGE_BYTES {
+                return Err(AppError::PayloadTooLarge);
+            }
+            while chunk.has_remaining() {
+                let c = chunk.chunk();
+                let n = c.len();
+                buf.put_slice(c);
+                chunk.advance(n);
+            }
+        }
+        return Ok(buf.freeze());
+    }
+    Err(AppError::bad_request("missing multipart field `file`"))
+}
+
+/// Sniffs the real image type from the bytes.
+fn sniff(data: &[u8]) -> AppResult<(&'static str, Option<i32>, Option<i32>)> {
+    use imagesize::ImageType;
+    let unsupported = || {
+        AppError::UnsupportedMediaType(format!(
+            "unsupported image type; allowed: {}",
+            ALLOWED_IMAGE_TYPES.join(", ")
+        ))
+    };
+    let content_type = match imagesize::image_type(data).map_err(|_| unsupported())? {
+        ImageType::Png => "image/png",
+        ImageType::Jpeg => "image/jpeg",
+        ImageType::Webp => "image/webp",
+        ImageType::Gif => "image/gif",
+        _ => return Err(unsupported()),
+    };
+    if !ALLOWED_IMAGE_TYPES.contains(&content_type) {
+        return Err(unsupported());
+    }
+    let size = imagesize::blob_size(data)
+        .map_err(|_| AppError::bad_request("could not read image dimensions"))?;
+    Ok((
+        content_type,
+        i32::try_from(size.width).ok(),
+        i32::try_from(size.height).ok(),
+    ))
+}
+
+async fn upload(state: AppState, sess: Session, form: FormData) -> AppResult<Response> {
+    let data = read_file_field(form).await?;
+    if data.is_empty() {
+        return Err(AppError::bad_request("empty file"));
+    }
+    let (content_type, width, height) = sniff(&data)?;
+    let id = Uuid::new_v4();
+    let key = format!("images/{id}");
+    let size_bytes = data.len() as i64;
+
+    state.storage.put(&key, content_type, data).await?;
+    let insert = sqlx::query!(
+        r#"INSERT INTO images (id, owner_id, s3_key, content_type, size_bytes, width, height)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
+        id,
+        sess.user_id,
+        key,
+        content_type,
+        size_bytes,
+        width,
+        height
+    )
+    .execute(&state.db)
+    .await;
+    if let Err(e) = insert {
+        if let Err(del) = state.storage.delete(&key).await {
+            tracing::warn!(error = ?del, key, "failed to clean up orphaned object");
+        }
+        return Err(e.into());
+    }
+
+    let info = ImageInfo {
+        id,
+        content_type: content_type.to_owned(),
+        size_bytes,
+        width,
+        height,
+        url: ImageInfo::url_for(id),
+    };
+    Ok(json_status(&info, StatusCode::CREATED))
+}
+
+async fn get(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
+    let row = sqlx::query!(
+        r#"SELECT im.s3_key, im.content_type FROM images im
+           WHERE im.id = $1
+             AND (im.owner_id = $2 OR EXISTS (
+                   SELECT 1 FROM box_items i JOIN memory_boxes b ON b.id = i.box_id
+                   WHERE i.image_id = im.id
+                     AND (b.owner_id = $2 OR EXISTS (
+                           SELECT 1 FROM box_shares s WHERE s.box_id = b.id AND s.user_id = $2))))"#,
+        id,
+        sess.user_id
+    )
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(AppError::NotFound)?;
+
+    let data = state.storage.get(&row.s3_key).await?;
+    let len = data.len();
+    let mut resp = Response::new(data.into());
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&row.content_type)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+/// Deletes images that no item references and that are older than `min_age`
+/// (uploads not attached to a box, or whose items/boxes were deleted).
+pub async fn gc_orphans(state: &AppState, min_age: Duration) -> AppResult<u64> {
+    let min_age_secs = min_age.as_secs_f64();
+    let keys = sqlx::query_scalar!(
+        r#"DELETE FROM images im
+           WHERE im.id IN (
+             SELECT o.id FROM images o
+             WHERE o.created_at < now() - make_interval(secs => $1)
+               AND NOT EXISTS (SELECT 1 FROM box_items i WHERE i.image_id = o.id)
+             ORDER BY o.created_at
+             LIMIT 500
+             FOR UPDATE SKIP LOCKED)
+           RETURNING im.s3_key"#,
+        min_age_secs
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let n = keys.len() as u64;
+    for key in keys {
+        if let Err(e) = state.storage.delete(&key).await {
+            tracing::warn!(error = ?e, key, "failed to delete orphaned image object");
+        }
+    }
+    Ok(n)
+}

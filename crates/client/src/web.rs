@@ -1,0 +1,538 @@
+//! Thin wrappers over browser APIs (fetch, file input, image decoding).
+//!
+//! Everything here is `async` + `!Send` and is driven by `wasm_bindgen_futures::spawn_local`.
+
+use storykeep_shared::{ALLOWED_IMAGE_TYPES, ApiError, CLIENT_ID_HEADER, MAX_IMAGE_BYTES};
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{
+    Blob, File, FormData, Headers, HtmlImageElement, HtmlInputElement, ImageBitmap, OffscreenCanvas,
+    OffscreenCanvasRenderingContext2d, Request, RequestCredentials, RequestInit, Response,
+};
+
+/// Header the server requires on state-changing requests (CSRF protection).
+const CSRF_HEADER: (&str, &str) = ("X-Requested-With", "storykeep");
+
+/// Largest edge of decoded image textures (keeps GPU memory and upload time small).
+const MAX_TEXTURE_EDGE: u32 = 1024;
+
+/// Why a request failed. `status == 0` means a network / browser level error.
+#[derive(Debug, Clone)]
+pub struct HttpFailure {
+    pub status: u16,
+    pub message: String,
+}
+
+impl HttpFailure {
+    pub fn network(err: impl Into<String>) -> Self {
+        Self {
+            status: 0,
+            message: err.into(),
+        }
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        self.status == 401
+    }
+}
+
+impl std::fmt::Display for HttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn js_err(prefix: &str, v: JsValue) -> HttpFailure {
+    let detail = v
+        .as_string()
+        .or_else(|| {
+            v.dyn_ref::<js_sys::Error>()
+                .map(|e| String::from(e.message()))
+        })
+        .unwrap_or_else(|| format!("{v:?}"));
+    HttpFailure::network(format!("{prefix}: {detail}"))
+}
+
+pub enum Body {
+    Empty,
+    Json(String),
+    Form(FormData),
+}
+
+thread_local! {
+    /// The id of the open event socket ([`storykeep_shared::ServerEvent::Hello`]), sent
+    /// on every request so its changes aren't echoed back over the socket.
+    static CLIENT_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Remembers (or forgets) the event socket's id for [`fetch`].
+pub fn set_client_id(id: Option<uuid::Uuid>) {
+    CLIENT_ID.with(|c| *c.borrow_mut() = id.map(|id| id.to_string()));
+}
+
+/// Performs a request against the same-origin API and returns the response on 2xx.
+/// Non-2xx responses are turned into an [`HttpFailure`] with the server's `ApiError` message.
+pub async fn fetch(method: &str, path: &str, body: Body) -> Result<Response, HttpFailure> {
+    let window = web_sys::window().ok_or_else(|| HttpFailure::network("no window"))?;
+    let init = RequestInit::new();
+    init.set_method(method);
+    init.set_credentials(RequestCredentials::SameOrigin);
+    let headers = Headers::new().map_err(|e| js_err("headers", e))?;
+    headers
+        .set("Accept", "application/json")
+        .map_err(|e| js_err("headers", e))?;
+    if method != "GET" && method != "HEAD" {
+        headers
+            .set(CSRF_HEADER.0, CSRF_HEADER.1)
+            .map_err(|e| js_err("headers", e))?;
+        if let Some(id) = CLIENT_ID.with(|c| c.borrow().clone()) {
+            headers
+                .set(CLIENT_ID_HEADER, &id)
+                .map_err(|e| js_err("headers", e))?;
+        }
+    }
+    match &body {
+        Body::Empty => {}
+        Body::Json(json) => {
+            headers
+                .set("Content-Type", "application/json")
+                .map_err(|e| js_err("headers", e))?;
+            init.set_body(&JsValue::from_str(json));
+        }
+        // The browser sets the multipart boundary itself.
+        Body::Form(form) => init.set_body(form),
+    }
+    init.set_headers(&headers);
+
+    let request = Request::new_with_str_and_init(path, &init).map_err(|e| js_err("request", e))?;
+    let response: Response = JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .map_err(|e| js_err("network error", e))?
+        .dyn_into()
+        .map_err(|e| js_err("network error", e))?;
+
+    if response.ok() {
+        return Ok(response);
+    }
+    let status = response.status();
+    let text = response_text(&response).await.unwrap_or_default();
+    let message = serde_json::from_str::<ApiError>(&text)
+        .map(|e| e.message)
+        .unwrap_or_else(|_| match status {
+            401 => "Not logged in".to_owned(),
+            502..=504 => "Server is unreachable".to_owned(),
+            _ => format!("Request failed (HTTP {status})"),
+        });
+    Err(HttpFailure { status, message })
+}
+
+pub async fn response_text(response: &Response) -> Result<String, HttpFailure> {
+    let promise = response.text().map_err(|e| js_err("read body", e))?;
+    let value = JsFuture::from(promise)
+        .await
+        .map_err(|e| js_err("read body", e))?;
+    Ok(value.as_string().unwrap_or_default())
+}
+
+pub async fn response_blob(response: &Response) -> Result<Blob, HttpFailure> {
+    let promise = response.blob().map_err(|e| js_err("read body", e))?;
+    JsFuture::from(promise)
+        .await
+        .map_err(|e| js_err("read body", e))?
+        .dyn_into()
+        .map_err(|e| js_err("read body", e))
+}
+
+/// RGBA8 (unpremultiplied, sRGB) pixels of a decoded image.
+#[derive(Debug, Clone)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Decodes any browser-supported image with `createImageBitmap`, downscaled so the longest
+/// edge is at most [`MAX_TEXTURE_EDGE`]. Avoids shipping image decoders in the wasm bundle.
+pub async fn decode_image(blob: Blob) -> Result<DecodedImage, HttpFailure> {
+    let window = web_sys::window().ok_or_else(|| HttpFailure::network("no window"))?;
+    let promise = window
+        .create_image_bitmap_with_blob(&blob)
+        .map_err(|e| js_err("decode image", e))?;
+    let bitmap: ImageBitmap = JsFuture::from(promise)
+        .await
+        .map_err(|e| js_err("decode image", e))?
+        .dyn_into()
+        .map_err(|e| js_err("decode image", e))?;
+
+    let (w, h) = (bitmap.width().max(1), bitmap.height().max(1));
+    let scale = (MAX_TEXTURE_EDGE as f32 / w.max(h) as f32).min(1.0);
+    let tw = ((w as f32 * scale).round() as u32).max(1);
+    let th = ((h as f32 * scale).round() as u32).max(1);
+
+    let result = (|| {
+        let canvas = OffscreenCanvas::new(tw, th).map_err(|e| js_err("canvas", e))?;
+        let ctx: OffscreenCanvasRenderingContext2d = canvas
+            .get_context("2d")
+            .map_err(|e| js_err("canvas", e))?
+            .ok_or_else(|| HttpFailure::network("canvas: no 2d context"))?
+            .dyn_into()
+            .map_err(|e| js_err("canvas", e.into()))?;
+        ctx.draw_image_with_image_bitmap_and_dw_and_dh(&bitmap, 0.0, 0.0, tw as f64, th as f64)
+            .map_err(|e| js_err("draw image", e))?;
+        let data = ctx
+            .get_image_data(0.0, 0.0, tw as f64, th as f64)
+            .map_err(|e| js_err("read pixels", e))?;
+        Ok(DecodedImage {
+            width: tw,
+            height: th,
+            rgba: data.data().0,
+        })
+    })();
+    bitmap.close();
+    result
+}
+
+/// Size of the texture a note is drawn on (4:3, like an index card).
+pub const NOTE_TEXTURE: (u32, u32) = (768, 576);
+/// Notes are laid out on a 512 × 384 card, drawn at this scale.
+const NOTE_SCALE: f64 = 1.5;
+
+/// Draws a note as a ruled index card and returns its RGBA pixels
+/// ([`NOTE_TEXTURE`] sized). Uses the browser's 2D canvas so no fonts ship in the bundle.
+pub fn render_note(title: &str, body: &str) -> Result<Vec<u8>, String> {
+    let (w, h) = NOTE_TEXTURE;
+    let (wf, hf) = (w as f64 / NOTE_SCALE, h as f64 / NOTE_SCALE);
+    let err = |e: JsValue| js_err("note", e).message;
+    let canvas = OffscreenCanvas::new(w, h).map_err(err)?;
+    let ctx: OffscreenCanvasRenderingContext2d = canvas
+        .get_context("2d")
+        .map_err(err)?
+        .ok_or("note: no 2d context")?
+        .dyn_into()
+        .map_err(|e| err(e.into()))?;
+
+    const PAD: f64 = 30.0;
+    const TITLE_LINE: f64 = 44.0;
+    const LINE: f64 = 36.0;
+    let has_title = !title.trim().is_empty();
+    let first = if has_title { 52.0 + TITLE_LINE } else { 64.0 };
+
+    ctx.scale(NOTE_SCALE, NOTE_SCALE).map_err(err)?;
+    ctx.set_fill_style_str("#fbf6ea");
+    ctx.fill_rect(0.0, 0.0, wf, hf);
+    // Ruling: a red header line and faint blue lines under each text line.
+    ctx.set_line_width(2.0);
+    ctx.set_stroke_style_str("#e2a3a0");
+    ctx.begin_path();
+    ctx.move_to(0.0, first - LINE + 8.0);
+    ctx.line_to(wf, first - LINE + 8.0);
+    ctx.stroke();
+    ctx.set_stroke_style_str("#c4d6e6");
+    let mut y = first + 8.0;
+    while y < hf {
+        ctx.begin_path();
+        ctx.move_to(0.0, y);
+        ctx.line_to(wf, y);
+        ctx.stroke();
+        y += LINE;
+    }
+
+    ctx.set_text_baseline("alphabetic");
+    ctx.set_fill_style_str("#3a2c25");
+    let max_width = wf - 2.0 * PAD;
+    if has_title {
+        ctx.set_font("bold 34px Georgia, 'Times New Roman', serif");
+        let lines = wrap(&ctx, title.trim(), max_width, 1);
+        for line in &lines {
+            ctx.fill_text(line, PAD, 52.0).map_err(err)?;
+        }
+    }
+    ctx.set_font("27px Georgia, 'Times New Roman', serif");
+    let rows = ((hf - first) / LINE).floor().max(1.0) as usize + 1;
+    for (i, line) in wrap(&ctx, body.trim(), max_width, rows).iter().enumerate() {
+        ctx.fill_text(line, PAD, first + i as f64 * LINE)
+            .map_err(err)?;
+    }
+
+    let data = ctx
+        .get_image_data(0.0, 0.0, w as f64, h as f64)
+        .map_err(err)?;
+    Ok(data.data().0)
+}
+
+/// Word-wraps `text` to at most `max_lines` lines of `max_width` pixels in the current
+/// font, ending with an ellipsis if it doesn't fit.
+fn wrap(
+    ctx: &OffscreenCanvasRenderingContext2d,
+    text: &str,
+    max_width: f64,
+    max_lines: usize,
+) -> Vec<String> {
+    let width = |s: &str| ctx.measure_text(s).map(|m| m.width()).unwrap_or(0.0);
+    let mut lines: Vec<String> = Vec::new();
+    let mut truncated = false;
+    let mut paragraphs = text.split('\n').peekable();
+    'paragraphs: while let Some(paragraph) = paragraphs.next() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let candidate = if line.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{line} {word}")
+            };
+            if width(&candidate) <= max_width {
+                line = candidate;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                if lines.len() == max_lines {
+                    truncated = true;
+                    break 'paragraphs;
+                }
+            }
+            // Break words longer than a whole line.
+            for ch in word.chars() {
+                line.push(ch);
+                if width(&line) > max_width {
+                    let last = line.pop().unwrap_or(' ');
+                    lines.push(std::mem::replace(&mut line, last.to_string()));
+                    if lines.len() == max_lines {
+                        truncated = true;
+                        break 'paragraphs;
+                    }
+                }
+            }
+        }
+        lines.push(line);
+        if lines.len() == max_lines {
+            truncated = paragraphs.peek().is_some();
+            break;
+        }
+    }
+    // Drop trailing blank lines; mark the cut if text remains.
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    if truncated && let Some(last) = lines.last_mut() {
+        while !last.is_empty() && width(&format!("{last}\u{2026}")) > max_width {
+            last.pop();
+        }
+        last.push('\u{2026}');
+    }
+    lines
+}
+
+fn canvas_2d(w: u32, h: u32) -> Result<OffscreenCanvasRenderingContext2d, String> {
+    let err = |e: JsValue| js_err("canvas", e).message;
+    OffscreenCanvas::new(w, h)
+        .map_err(err)?
+        .get_context("2d")
+        .map_err(err)?
+        .ok_or("canvas: no 2d context")?
+        .dyn_into()
+        .map_err(|e| err(e.into()))
+}
+
+fn pixels(ctx: &OffscreenCanvasRenderingContext2d, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let data = ctx
+        .get_image_data(0.0, 0.0, w as f64, h as f64)
+        .map_err(|e| js_err("canvas", e).message)?;
+    Ok(data.data().0)
+}
+
+/// Tiny deterministic noise for scattering pattern details.
+fn hash01(i: u32) -> f64 {
+    let mut x = i.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2C1B_3C6D);
+    x ^= x >> 12;
+    (x % 10_000) as f64 / 10_000.0
+}
+
+/// A faded sepia snapshot (dunes under a pale sky) for decorative polaroids. RGBA, 256².
+pub fn render_sepia_photo(seed: u32) -> Result<Vec<u8>, String> {
+    let (w, h) = (256u32, 256u32);
+    let (wf, hf) = (w as f64, h as f64);
+    let ctx = canvas_2d(w, h)?;
+    let sky = ctx.create_linear_gradient(0.0, 0.0, 0.0, hf);
+    let _ = sky.add_color_stop(0.0, "#efe2c4");
+    let _ = sky.add_color_stop(1.0, "#d9c29a");
+    ctx.set_fill_style_canvas_gradient(&sky);
+    ctx.fill_rect(0.0, 0.0, wf, hf);
+    let horizon = hf * (0.45 + hash01(seed) * 0.15);
+    for (i, color) in ["#c9a878", "#b8925f", "#a98250"].into_iter().enumerate() {
+        ctx.set_fill_style_str(color);
+        ctx.begin_path();
+        let y0 = horizon + i as f64 * hf * 0.12;
+        ctx.move_to(0.0, y0);
+        let bump = hash01(seed + i as u32 * 13) * 40.0;
+        ctx.bezier_curve_to(
+            wf * 0.3,
+            y0 - 30.0 - bump,
+            wf * 0.6,
+            y0 + 25.0,
+            wf,
+            y0 - bump * 0.5,
+        );
+        ctx.line_to(wf, hf);
+        ctx.line_to(0.0, hf);
+        ctx.fill();
+    }
+    // A post or a figure on the dunes.
+    ctx.set_fill_style_str("rgba(90,64,40,0.85)");
+    let x = wf * (0.55 + hash01(seed + 3) * 0.3);
+    ctx.fill_rect(x, horizon - 4.0, 9.0, 34.0);
+    ctx.begin_path();
+    let _ = ctx.arc(x + 4.5, horizon - 8.0, 9.0, 0.0, std::f64::consts::TAU);
+    ctx.fill();
+    // Grain.
+    for i in 0..900 {
+        let (gx, gy) = (hash01(seed * 977 + i) * wf, hash01(seed * 331 + i * 7) * hf);
+        ctx.set_fill_style_str(if i % 2 == 0 {
+            "rgba(255,248,230,0.12)"
+        } else {
+            "rgba(60,40,20,0.10)"
+        });
+        ctx.fill_rect(gx, gy, 1.5, 1.5);
+    }
+    pixels(&ctx, w, h)
+}
+
+/// Validates a picked file client-side (the server re-checks by sniffing the bytes).
+pub fn check_image_file(file: &File) -> Result<(), String> {
+    let size = file.size() as usize;
+    if size > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Image is too large ({:.1} MiB, max {} MiB)",
+            size as f64 / (1024.0 * 1024.0),
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    let ty = file.type_();
+    if !ty.is_empty() && !ALLOWED_IMAGE_TYPES.contains(&ty.as_str()) {
+        return Err(format!("Unsupported image type {ty}"));
+    }
+    Ok(())
+}
+
+/// Builds the multipart body for `POST /api/images`.
+pub fn image_form(file: &File) -> Result<FormData, HttpFailure> {
+    let form = FormData::new().map_err(|e| js_err("form", e))?;
+    form.append_with_blob_and_filename("file", file, &file.name())
+        .map_err(|e| js_err("form", e))?;
+    Ok(form)
+}
+
+/// Opens the browser's file picker (via a detached `<input type=file>`) and calls
+/// `on_pick` with the chosen file. Nothing happens if the user cancels.
+///
+/// Must be called shortly after a user gesture (a click), which egui buttons provide.
+pub fn pick_image_file(on_pick: impl FnOnce(File) + 'static) -> Result<(), String> {
+    let document = web_sys::window()
+        .and_then(|w| w.document())
+        .ok_or("no document")?;
+    let input: HtmlInputElement = document
+        .create_element("input")
+        .map_err(|_| "cannot create file input")?
+        .dyn_into()
+        .map_err(|_| "cannot create file input")?;
+    input.set_type("file");
+    input.set_accept(&ALLOWED_IMAGE_TYPES.join(","));
+
+    let input_for_cb = input.clone();
+    let on_change = Closure::once_into_js(move || {
+        if let Some(file) = input_for_cb.files().and_then(|files| files.get(0)) {
+            on_pick(file);
+        }
+    });
+    input.set_onchange(Some(on_change.unchecked_ref()));
+    input.click();
+    Ok(())
+}
+
+/// Files dropped onto the page (from the desktop or a file manager), with where they
+/// landed: CSS pixels from the canvas's top left (Bevy's logical viewport position).
+pub struct DroppedFiles {
+    pub files: Vec<File>,
+    pub position: [f32; 2],
+}
+
+thread_local! {
+    static DROPPED: std::cell::RefCell<Vec<DroppedFiles>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether a drag carries files (not text or a link dragged within the page).
+fn carries_files(event: &web_sys::DragEvent) -> bool {
+    event
+        .data_transfer()
+        .is_some_and(|dt| dt.types().includes(&JsValue::from_str("Files"), 0))
+}
+
+/// Starts collecting files dropped anywhere on the page (see [`take_dropped_files`]).
+/// Without this the browser would leave the app to show a dropped picture.
+pub fn listen_for_dropped_files() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let on_over = Closure::<dyn Fn(web_sys::DragEvent)>::new(|event: web_sys::DragEvent| {
+        if carries_files(&event) {
+            event.prevent_default();
+            if let Some(dt) = event.data_transfer() {
+                dt.set_drop_effect("copy");
+            }
+        }
+    });
+    let on_drop = Closure::<dyn Fn(web_sys::DragEvent)>::new(|event: web_sys::DragEvent| {
+        if !carries_files(&event) {
+            return;
+        }
+        event.prevent_default();
+        let Some(list) = event.data_transfer().and_then(|dt| dt.files()) else {
+            return;
+        };
+        let files: Vec<File> = (0..list.length()).filter_map(|i| list.get(i)).collect();
+        if files.is_empty() {
+            return;
+        }
+        let (mut x, mut y) = (event.client_x() as f32, event.client_y() as f32);
+        if let Some(canvas) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("storykeep"))
+        {
+            let rect = canvas.get_bounding_client_rect();
+            x -= rect.left() as f32;
+            y -= rect.top() as f32;
+        }
+        DROPPED.with(|d| {
+            d.borrow_mut().push(DroppedFiles {
+                files,
+                position: [x, y],
+            })
+        });
+    });
+    let _ = window.add_event_listener_with_callback("dragover", on_over.as_ref().unchecked_ref());
+    let _ = window.add_event_listener_with_callback("drop", on_drop.as_ref().unchecked_ref());
+    // Listening for the life of the page.
+    on_over.forget();
+    on_drop.forget();
+}
+
+/// Drops since the last call, oldest first.
+pub fn take_dropped_files() -> Vec<DroppedFiles> {
+    DROPPED.with(|d| std::mem::take(&mut *d.borrow_mut()))
+}
+
+/// Draws the image at `url` (anything the browser shows, SVG included) into a
+/// `size`×`size` square. Returns RGBA (unpremultiplied, sRGB).
+pub async fn rasterize_image(url: &str, size: u32) -> Result<Vec<u8>, String> {
+    let err = |e: JsValue| js_err(url, e).message;
+    let image = HtmlImageElement::new().map_err(err)?;
+    image.set_src(url);
+    JsFuture::from(image.decode()).await.map_err(err)?;
+    let ctx = canvas_2d(size, size)?;
+    let s = size as f64;
+    ctx.draw_image_with_html_image_element_and_dw_and_dh(&image, 0.0, 0.0, s, s)
+        .map_err(err)?;
+    pixels(&ctx, size, size)
+}

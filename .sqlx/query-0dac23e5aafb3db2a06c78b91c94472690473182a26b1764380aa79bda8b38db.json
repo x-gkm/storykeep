@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO box_placements (box_id, user_id, placement) VALUES ($1, $2, $3)\n           ON CONFLICT (box_id, user_id)\n           DO UPDATE SET placement = EXCLUDED.placement, updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0dac23e5aafb3db2a06c78b91c94472690473182a26b1764380aa79bda8b38db"
+}

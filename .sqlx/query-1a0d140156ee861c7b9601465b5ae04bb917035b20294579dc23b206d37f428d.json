@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.owner_id FROM memory_boxes b\n           WHERE b.id = $1\n             AND (b.owner_id = $2\n                  OR EXISTS (SELECT 1 FROM box_shares s WHERE s.box_id = b.id AND s.user_id = $2))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memory_boxes",
+            "name": "owner_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1a0d140156ee861c7b9601465b5ae04bb917035b20294579dc23b206d37f428d"
+}

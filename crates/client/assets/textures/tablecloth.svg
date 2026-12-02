@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 512 512">
+  <!-- The tablecloth: dark burgundy, woven, embroidered with roses and leaves. One tile
+       of a seamless repeat (the motifs are drawn at every wrapped offset). Used by the
+       3D table (scene.rs) and the loading screen (index.html). -->
+  <defs>
+    <!-- 42 thread pairs across the tile, so the weave repeats seamlessly too. -->
+    <pattern id="weave" width="12.190476" height="12.190476" patternUnits="userSpaceOnUse">
+      <path d="M-1 -1 L13.19 13.19" stroke="rgba(70,22,20,0.35)" stroke-width="1"/>
+      <path d="M5.095 -1 L13.19 7.095 M-1 5.095 L7.095 13.19" stroke="rgba(12,4,4,0.35)" stroke-width="1"/>
+    </pattern>
+    <!-- A rose of radius 17 around the origin: two leaves, a dark disc, a spiral of
+         lighter and darker strokes. -->
+    <g id="rose">
+      <g fill="rgba(46,62,34,0.85)">
+        <ellipse cx="-17.98" cy="14.27" rx="10.54" ry="4.42" transform="rotate(141.57 -17.98 14.27)"/>
+        <ellipse cx="17.98" cy="14.27" rx="10.54" ry="4.42" transform="rotate(38.43 17.98 14.27)"/>
+      </g>
+      <path d="M-11.32 8.99 L-24.64 19.55 M11.32 8.99 L24.64 19.55" stroke="rgba(90,110,60,0.6)" stroke-width="1" fill="none"/>
+      <circle r="17" fill="rgba(88,20,20,0.95)"/>
+      <g fill="none" stroke-width="2.2" stroke-linecap="round">
+        <path d="M15.64 0 A15.64 15.64 0 1 1 4.833 -14.875" stroke="rgba(150,42,38,0.9)"/>
+        <path d="M3.183 11.467 A11.9 11.9 0 1 1 11.889 0.515" stroke="rgba(60,12,12,0.9)"/>
+        <path d="M-6.992 4.207 A8.16 8.16 0 1 1 1.842 7.950" stroke="rgba(150,42,38,0.9)"/>
+        <path d="M-3.209 -3.040 A4.42 4.42 0 1 1 -3.884 2.110" stroke="rgba(60,12,12,0.9)"/>
+      </g>
+    </g>
+    <!-- A little sprig of three leaves between the roses. -->
+    <g id="sprig" fill="rgba(46,62,34,0.7)">
+      <ellipse cx="6.44" cy="2.73" rx="6" ry="2.5" transform="rotate(23 6.44 2.73)"/>
+      <ellipse cx="-5.59" cy="4.21" rx="6" ry="2.5" transform="rotate(143 -5.59 4.21)"/>
+      <ellipse cx="-2.16" cy="-6.66" rx="6" ry="2.5" transform="rotate(252 -2.16 -6.66)"/>
+    </g>
+    <g id="motifs">
+      <use xlink:href="#rose" transform="translate(36 58) rotate(40) scale(1.05)"/>
+      <use xlink:href="#sprig" transform="translate(166 70) rotate(15)"/>
+      <use xlink:href="#rose" transform="translate(281 69) rotate(200) scale(0.95)"/>
+      <use xlink:href="#sprig" transform="translate(410 59) rotate(110)"/>
+      <use xlink:href="#sprig" transform="translate(90 197) rotate(250)"/>
+      <use xlink:href="#rose" transform="translate(229 186) rotate(310) scale(1.12)"/>
+      <use xlink:href="#sprig" transform="translate(357 199) rotate(60)"/>
+      <use xlink:href="#rose" transform="translate(476 196) rotate(120) scale(0.92)"/>
+      <use xlink:href="#rose" transform="translate(27 324) rotate(270) scale(1.0)"/>
+      <use xlink:href="#sprig" transform="translate(163 315) rotate(190)"/>
+      <use xlink:href="#rose" transform="translate(293 327) rotate(20) scale(1.08)"/>
+      <use xlink:href="#sprig" transform="translate(421 323) rotate(300)"/>
+      <use xlink:href="#sprig" transform="translate(101 444) rotate(80)"/>
+      <use xlink:href="#rose" transform="translate(219 452) rotate(160) scale(0.9)"/>
+      <use xlink:href="#sprig" transform="translate(349 441) rotate(220)"/>
+      <use xlink:href="#rose" transform="translate(484 446) rotate(80) scale(1.03)"/>
+    </g>
+  </defs>
+  <rect width="512" height="512" fill="#2a0f0f"/>
+  <rect width="512" height="512" fill="url(#weave)"/>
+  <use xlink:href="#motifs" x="-512" y="-512"/>
+  <use xlink:href="#motifs" x="0" y="-512"/>
+  <use xlink:href="#motifs" x="512" y="-512"/>
+  <use xlink:href="#motifs" x="-512" y="0"/>
+  <use xlink:href="#motifs" x="0" y="0"/>
+  <use xlink:href="#motifs" x="512" y="0"/>
+  <use xlink:href="#motifs" x="-512" y="512"/>
+  <use xlink:href="#motifs" x="0" y="512"/>
+  <use xlink:href="#motifs" x="512" y="512"/>
+</svg>
