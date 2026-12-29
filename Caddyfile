@@ -1,0 +1,5 @@
+{$SITE_ADDRESS} {
+	# The client is one big WebAssembly file.
+	encode zstd gzip
+	reverse_proxy app:3030
+}

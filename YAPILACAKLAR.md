@@ -1,0 +1,45 @@
+# Yapılacaklar
+
+`[x]` yapıldı ve denendi, `[ ]` bekliyor.
+
+## 1. Kurulum
+
+- [x] PostgreSQL 18 indirildi ve Docker'da çalışıyor (`docker compose up -d db`, yalnızca bu bilgisayardan `127.0.0.1:5432`)
+- [ ] İsteğe bağlı: `psql` komutu için `sudo apt install postgresql-client`
+
+## 2. Sunucu düzeltmeleri
+
+- [x] Bağlantı silinince, paylaşılan kutunun karşı tarafın masasındaki eski konumu da siliniyor
+- [x] API testleri servisler kapalıyken "ok" demiyor, hata veriyor (bilerek atlamak için `SKIP_API_TESTS=1`)
+- [x] Giriş, kayıt ve kullanıcı aramaya deneme sınırı (429 + `Retry-After`)
+- [x] `COOKIE_SECURE`, sunucu dışarıya açıksa varsayılan olarak açık
+- [x] Görünen ad değişince diğer kullanıcılara canlı bildiriliyor
+- [x] Depodan silinemeyen fotoğraflar sonraki temizlikte yeniden deneniyor
+- [x] Her düzeltme için test
+
+## 3. Ekran ve kutu büyütme hareketleri
+
+- [x] Ctrl + tekerlek ve trackpad kıstırması sayfayı değil sahneyi büyütüyor
+- [x] Kutunun üstünde başlayan iki parmak hareketi kutuyu sürüklemiyor, yakınlaştırıyor
+- [x] Yakınlaştırma hızı Windows ekran ölçeğinden (%125, %150) etkilenmiyor
+- [x] Aynı miktarda ileri ve geri tekerlek aynı görünüme dönüyor
+- [x] Kutu kapalıyken imlecin olduğu yere yakınlaşıyor
+- [x] Masa sürüklenirken imlecin altında kalıyor
+- [x] Açık kutuya yakınlaşınca kutunun kartı ekrandan taşmıyor
+- [ ] Gerçek telefon/tablet ve trackpad ile elle deneme
+
+## 4. Yayına alma (deploy)
+
+- [x] `Dockerfile`, `compose.yaml` (HTTPS proxy + sunucu + PostgreSQL + fotoğraf deposu), `.env.example`
+- [x] Kurulum, güncelleme ve yedekleme anlatımı: `docs/deploy.md`
+- [x] Docker imajı derlendi ve tüm sistem bu bilgisayarda denendi
+- [ ] Sunucu ve alan adı seçimi
+- [ ] Sunucuya kurulum ve canlı adresin kontrolü
+- [ ] Düzenli yedekleme
+
+## 5. Depo
+
+- [x] CI dosyası yazıldı (`.github/workflows/ci.yml`)
+- [ ] CI'ın GitHub'da ilk kez çalışması (push gerekiyor)
+- [x] Değişiklikler `fixes-zoom-deploy` dalında commit edildi
+- [ ] Dalın GitHub'a gönderilmesi ve pull request

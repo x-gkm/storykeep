@@ -1,0 +1,9 @@
+.git
+.github
+.env
+target
+dist
+data
+result
+result-*
+*.docx
