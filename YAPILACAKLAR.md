@@ -46,6 +46,8 @@
 
 - [x] Ahşap ve teneke dokusu, içte keçe, örtüde kumaş dokusu, kâğıtta lif
 - [x] Kutuların altında yumuşak gölge, yandan gelen lamba ışığı
+- [x] İlk açılıştaki uzun donma giderildi (bu bilgisayarda 32 saniyeden 4 saniyeye)
+- [x] Yavaş cihazda kalite kendiliğinden düşüyor
 - [ ] Telefonda akıcılık denemesi
 
 ## 4. Yayına alma (deploy)

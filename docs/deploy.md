@@ -45,7 +45,9 @@ docker compose up -d --build
 docker compose logs -f app
 ```
 
-With `SITE_ADDRESS=localhost` it runs on your own machine at https://localhost, with a
+To try it on your own machine, open http://localhost:3030: browsers trust `localhost` as it
+is, so there is no certificate warning. (`APP_PORT` in `.env` changes the port; it can't be reached from
+other machines.) With `SITE_ADDRESS=localhost` it runs on your own machine at https://localhost, with a
 certificate the browser warns about.
 
 Building compiles Bevy: it takes a while, several GB of disk and about 4 GB of memory. For a

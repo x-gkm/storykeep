@@ -48,6 +48,7 @@ pub struct ScenePlugin;
 
 impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
+        trim_shaders(app);
         app.insert_resource(ClearColor(TABLE_COLOR))
             .insert_resource(GlobalAmbientLight {
                 color: Color::srgb(1.0, 0.82, 0.66),
@@ -58,6 +59,18 @@ impl Plugin for ScenePlugin {
             .add_systems(OnEnter(AppState::Login), spawn_demo_tin)
             .add_systems(Update, (follow_lamp, fade_far_table, animate_demo_tin, apply_cloth));
     }
+}
+
+/// Swaps Bevy's shadow shader for one without the kinds of shadow not used here, which
+/// take the browser many seconds to compile (see the file). Its loading has only been
+/// asked for at this point; the file is read once the app runs.
+fn trim_shaders(app: &App) {
+    use bevy::asset::io::embedded::EmbeddedAssetRegistry;
+    app.world().resource::<EmbeddedAssetRegistry>().insert_asset(
+        "shadows.wesl".into(),
+        "bevy_pbr/render/shadows.wesl".as_ref(),
+        &include_bytes!("shaders/shadows.wesl")[..],
+    );
 }
 
 #[derive(Component)]
@@ -162,6 +175,17 @@ fn spawn_table(
             Transform::default(),
         ))
         .observe(deselect_on_table_click);
+
+    // Under the table, never seen: a sheet like the notes and photos, so that the browser
+    // compiles their shader while loading and not when the first box is opened.
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(0.01, 0.01, 0.01))),
+        MeshMaterial3d(materials.add(StandardMaterial::default())),
+        Transform::from_xyz(0.0, -1.0, 0.0),
+        bevy::camera::visibility::NoFrustumCulling,
+        bevy::light::NotShadowCaster,
+        Pickable::IGNORE,
+    ));
 
     // A warm lamp hanging over whatever you look at.
     commands.spawn((

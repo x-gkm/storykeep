@@ -30,8 +30,12 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY:?set it in .env}
       S3_BUCKET: storykeep-images
       COOKIE_SECURE: "true"
-      # Only the proxy can reach the server (no published port).
+      # Only the proxy (and this machine) can reach the server.
       TRUST_PROXY: "true"
+    # http://localhost:3030 on this machine only: browsers trust localhost as it is, while
+    # the proxy's certificate for it is one they don't know.
+    ports:
+      - "127.0.0.1:${APP_PORT:-3030}:3030"
     depends_on:
       db:
         condition: service_healthy

@@ -433,7 +433,7 @@ mod tests {
         let mut texts: Vec<String> = Vec::new();
         for f in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
             let path = f.unwrap().path();
-            if path.ends_with("lang.rs") {
+            if path.ends_with("lang.rs") || path.extension().is_none_or(|e| e != "rs") {
                 continue;
             }
             let src = std::fs::read_to_string(&path).unwrap();

@@ -45,6 +45,9 @@ contributor, editor; table in `docs/api.md`). **Ask `BoxRole::can_add` / `can_ed
   `lang::TURKISH` (`cargo test -p storykeep-client` finds missing ones).
 - Surfaces (wood, tin, felt, cloth weave) are generated in `crates/client/src/textures.rs`; a box that
   is neither metallic nor lacquered is wood (`Surfaces::of`).
+- Shaders are compiled in the browser, and on Windows that freezes the page for seconds each.
+  `src/shaders/shadows.wesl` replaces Bevy's shadows with only what the scene uses (one spot
+  light); keep the number of different material / mesh-attribute combinations small.
 - `migrations/` – sqlx migrations, applied by the server at startup.
 - `flake/` – Nix dev env (flake-parts + import-tree). `flake.nix` is generated: edit `flake/*.nix`
   and run `nix run .#write-flake` if inputs change.

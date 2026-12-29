@@ -39,6 +39,8 @@ mod people;
 #[cfg(target_arch = "wasm32")]
 mod presence;
 #[cfg(target_arch = "wasm32")]
+mod quality;
+#[cfg(target_arch = "wasm32")]
 mod scene;
 #[cfg(target_arch = "wasm32")]
 mod state;
@@ -98,7 +100,7 @@ fn main() {
             panels::PanelsPlugin,
             people::PeoplePlugin,
         ))
-        .add_plugins(presence::PresencePlugin)
+        .add_plugins((presence::PresencePlugin, quality::QualityPlugin))
         .run();
 }
 
