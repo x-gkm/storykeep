@@ -705,31 +705,89 @@ pub fn render_sepia_photo(seed: u32) -> Result<Vec<u8>, String> {
     pixels(&ctx, w, h)
 }
 
-/// Validates a picked file client-side (the server re-checks by sniffing the bytes).
-pub fn check_image_file(file: &File) -> Result<(), String> {
-    let size = file.size() as usize;
-    if size > MAX_IMAGE_BYTES {
-        return Err(tf(
-            "Image is too large ({} MiB, max {} MiB)",
-            &[
-                &format!("{:.1}", size as f64 / (1024.0 * 1024.0)),
-                &(MAX_IMAGE_BYTES / (1024 * 1024)),
-            ],
-        ));
-    }
+/// Longest edge of a photo as uploaded (pixels): more than the scene or a card shows.
+const PHOTO_EDGE: u32 = 2048;
+const PHOTO_QUALITY: f64 = 0.82;
+/// Largest file worth reading at all; what matters is its size once made smaller.
+const MAX_PICKED_BYTES: f64 = 60.0 * 1024.0 * 1024.0;
+
+/// Checks a picked file and makes a photo smaller, then builds the multipart body for
+/// `POST /api/images`. (The server re-checks by sniffing the bytes.)
+pub async fn image_form(file: &File) -> Result<FormData, HttpFailure> {
     let ty = file.type_();
     if !ty.is_empty() && !ALLOWED_IMAGE_TYPES.contains(&ty.as_str()) {
-        return Err(tf("Unsupported image type {}", &[&ty]));
+        return Err(HttpFailure::network(tf("Unsupported image type {}", &[&ty])));
     }
-    Ok(())
-}
-
-/// Builds the multipart body for `POST /api/images`.
-pub fn image_form(file: &File) -> Result<FormData, HttpFailure> {
+    let too_large = |size: f64, max: f64| {
+        HttpFailure::network(tf(
+            "Image is too large ({} MiB, max {} MiB)",
+            &[
+                &format!("{:.1}", size / (1024.0 * 1024.0)),
+                &(max / (1024.0 * 1024.0)),
+            ],
+        ))
+    };
+    if file.size() > MAX_PICKED_BYTES {
+        return Err(too_large(file.size(), MAX_PICKED_BYTES));
+    }
+    // A GIF may move: left alone. If it can't be made smaller, the file goes as it is.
+    let smaller = if ty == "image/gif" {
+        None
+    } else {
+        shrink(file)
+            .await
+            .inspect_err(|e| bevy::log::warn!("could not shrink the photo: {e}"))
+            .ok()
+            .filter(|b| b.size() < file.size())
+    };
+    let blob: &Blob = smaller.as_ref().unwrap_or(file);
+    if blob.size() > MAX_IMAGE_BYTES as f64 {
+        return Err(too_large(blob.size(), MAX_IMAGE_BYTES as f64));
+    }
     let form = FormData::new().map_err(|e| js_err("form", e))?;
-    form.append_with_blob_and_filename("file", file, &file.name())
+    form.append_with_blob_and_filename("file", blob, &file.name())
         .map_err(|e| js_err("form", e))?;
     Ok(form)
+}
+
+/// The photo at most [`PHOTO_EDGE`] long, encoded again. That also leaves out what the
+/// camera wrote into the file, such as where it was taken.
+async fn shrink(file: &File) -> Result<Blob, HttpFailure> {
+    let window = web_sys::window().ok_or_else(|| HttpFailure::network("no window"))?;
+    let promise = window
+        .create_image_bitmap_with_blob(file)
+        .map_err(|e| js_err("decode image", e))?;
+    let bitmap: ImageBitmap = JsFuture::from(promise)
+        .await
+        .map_err(|e| js_err("decode image", e))?
+        .dyn_into()
+        .map_err(|e| js_err("decode image", e))?;
+    let (w, h) = (bitmap.width().max(1), bitmap.height().max(1));
+    let scale = (PHOTO_EDGE as f64 / w.max(h) as f64).min(1.0);
+    let size = |v: u32| ((v as f64 * scale).round() as u32).max(1);
+    let (tw, th) = (size(w), size(h));
+    let ctx = canvas_2d(tw, th).map_err(HttpFailure::network)?;
+    let drawn =
+        ctx.draw_image_with_image_bitmap_and_dw_and_dh(&bitmap, 0.0, 0.0, tw as f64, th as f64);
+    bitmap.close();
+    drawn.map_err(|e| js_err("draw image", e))?;
+    let options = web_sys::ImageEncodeOptions::new();
+    // JPEG has no transparency; WebP does (a browser that can't write it gives a PNG).
+    options.set_type(if file.type_() == "image/jpeg" {
+        "image/jpeg"
+    } else {
+        "image/webp"
+    });
+    options.set_quality(PHOTO_QUALITY);
+    let promise = ctx
+        .canvas()
+        .convert_to_blob_with_options(&options)
+        .map_err(|e| js_err("encode image", e))?;
+    JsFuture::from(promise)
+        .await
+        .map_err(|e| js_err("encode image", e))?
+        .dyn_into()
+        .map_err(|e| js_err("encode image", e))
 }
 
 /// Opens the browser's file picker (via a detached `<input type=file>`) and calls

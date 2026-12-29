@@ -49,6 +49,12 @@
 - [x] Harita kartı: arama, konumum, tıklayarak işaretleme, Yandex Haritalar'da açma
 - [x] Menüde kutu listesi okla açılıp kapanıyor
 
+## 3e. Yükleme sınırı
+
+- [x] Kişi başı 100 MB fotoğraf sınırı, kullanılan alan kartta görünüyor
+- [x] Fotoğraflar yüklenmeden önce tarayıcıda küçültülüyor (en uzun kenar 2048 piksel)
+- [x] Son silinenler'den kalıcı silme (yer açar)
+
 ## 3c. Görüntü
 
 - [x] Ahşap ve teneke dokusu, içte keçe, örtüde kumaş dokusu, kâğıtta lif

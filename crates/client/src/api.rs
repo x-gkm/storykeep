@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use storykeep_shared::{
        BoxDetail, BoxItem, BoxPlacement, BoxPresence, BoxRole, CommentRequest, PresenceRequest,
-    SealRequest, TrashedBox, TrashedItem, ConnectRequest, Connection, CreateBoxRequest,
+    ImageUsage, SealRequest, TrashedBox, TrashedItem, ConnectRequest, Connection, CreateBoxRequest,
     CreateItemRequest, ImageInfo, ItemTransform, LoginRequest, Me, MemoryBox, PublicUser,
     RegisterRequest, ServerEvent, ShareRequest, UpdateBoxRequest, UpdateItemRequest,
 };
@@ -92,6 +92,13 @@ pub enum ApiReply {
         box_id: Uuid,
         result: ApiResult<Vec<TrashedItem>>,
     },
+    /// Something was deleted for good: from the trash of a box, or a box of mine.
+    Purged {
+        box_id: Option<Uuid>,
+        result: ApiResult<()>,
+    },
+    /// How much my photos take up.
+    ImageUsage(ApiResult<ImageUsage>),
     /// My deleted boxes.
     Trash(ApiResult<Vec<TrashedBox>>),
     BoxRestored(ApiResult<MemoryBox>),
@@ -454,6 +461,44 @@ impl Api {
         );
     }
 
+    /// Deletes a deleted item for good.
+    pub fn purge_item(&self, box_id: Uuid, item_id: Uuid) {
+        self.spawn(
+            "DELETE",
+            format!("/api/boxes/{box_id}/trash/{item_id}"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::Purged {
+                box_id: Some(box_id),
+                result,
+            },
+        );
+    }
+
+    /// Deletes a deleted box for good.
+    pub fn purge_box(&self, id: Uuid) {
+        self.spawn(
+            "DELETE",
+            format!("/api/trash/{id}"),
+            Body::Empty,
+            Auth::Required,
+            |result| ApiReply::Purged {
+                box_id: None,
+                result,
+            },
+        );
+    }
+
+    pub fn load_usage(&self) {
+        self.spawn(
+            "GET",
+            "/api/images/usage".into(),
+            Body::Empty,
+            Auth::Required,
+            ApiReply::ImageUsage,
+        );
+    }
+
     pub fn load_trash(&self) {
         self.spawn(
             "GET",
@@ -612,18 +657,12 @@ impl Api {
     pub fn upload_image(&self, box_id: Uuid, file: web_sys::File, caption: String) {
         let tx = self.tx.clone();
             spawn_local(async move {
-                let result = match web::check_image_file(&file) {
-                    Err(msg) => Err(HttpFailure::network(msg)),
-                    Ok(()) => {
-                        let _ = tx.send(ApiReply::UploadStarted { box_id }).await;
-                        match web::image_form(&file) {
-                            Ok(form) => {
-                                send_json::<ImageInfo>("POST", "/api/images", Body::Form(form))
-                                    .await
-                            }
-                            Err(e) => Err(e),
-                        }
+                let _ = tx.send(ApiReply::UploadStarted { box_id }).await;
+                let result = match web::image_form(&file).await {
+                    Ok(form) => {
+                        send_json::<ImageInfo>("POST", "/api/images", Body::Form(form)).await
                     }
+                    Err(e) => Err(e),
                 };
                 let expired = matches!(&result, Err(e) if e.is_unauthorized());
                 let _ = tx

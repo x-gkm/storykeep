@@ -89,6 +89,7 @@ web-sys = { version = "0.3", features = [
     "WebSocket",
     "Navigator",
     "Storage",
+    "ImageEncodeOptions",
 ] }
 async-channel = "2"
 console_error_panic_hook = "0.1"

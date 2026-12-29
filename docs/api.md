@@ -59,6 +59,9 @@ a minute. Counted in the server's memory (`crates/server/src/limit.rs`).
 | POST | /api/boxes/{id}/items/{item_id}/comments | CommentRequest | BoxItem | owner, editor or contributor |
 | DELETE | /api/boxes/{id}/items/{item_id}/comments/{comment_id} | – | BoxItem | the comment's author, box owner or editor |
 | GET | /api/trash | – | Vec\<TrashedBox\> | the caller's own deleted boxes |
+| DELETE | /api/boxes/{id}/trash/{item_id} | – | 204 | whoever may delete the item: a deleted item, and its picture, for good |
+| DELETE | /api/trash/{id} | – | 204 | owner only: a deleted box for good, with everything in it |
+| GET | /api/images/usage | – | ImageUsage | how much the caller's images take up, of `MAX_USER_IMAGE_BYTES` (100 MiB). An upload that doesn't fit gets 403. Deleted pictures count until deleted for good |
 | POST | /api/boxes/{id}/restore | – | MemoryBox | owner only: back with its contents and shares |
 | PUT | /api/presence | PresenceRequest | Vec\<BoxPresence\> | which box is open in this tab (needs `X-Storykeep-Client`); answers with who has which of the caller's boxes open |
 | POST | /api/images | multipart, field `file` | 201 ImageInfo | ≤ MAX_IMAGE_BYTES, ALLOWED_IMAGE_TYPES; type is sniffed from the bytes, not trusted from the client |

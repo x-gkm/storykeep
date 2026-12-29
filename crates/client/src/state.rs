@@ -194,6 +194,7 @@ fn enter_room(mut room: ResMut<Room>, api: Res<Api>) {
     room.loading = true;
     room.chosen = web::recall(CHOSEN_KEY).and_then(|id| id.parse().ok());
     api.load_boxes();
+    api.load_usage();
 }
 
 fn handle_session_expired(

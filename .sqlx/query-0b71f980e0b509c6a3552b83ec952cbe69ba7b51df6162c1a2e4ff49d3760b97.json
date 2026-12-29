@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO images (id, owner_id, s3_key, content_type, size_bytes, width, height)\n           VALUES ($1, $2, $3, $4, $5, $6, $7)",
+  "query": "INSERT INTO images (id, owner_id, s3_key, content_type, size_bytes, width, height)\n               VALUES ($1, $2, $3, $4, $5, $6, $7)",
   "describe": {
     "columns": [],
     "parameters": {
@@ -16,5 +16,5 @@
     },
     "nullable": []
   },
-  "hash": "0a4889c58616a30fae1d707516694839c90e819c66efa836fda651ad122329c5"
+  "hash": "0b71f980e0b509c6a3552b83ec952cbe69ba7b51df6162c1a2e4ff49d3760b97"
 }

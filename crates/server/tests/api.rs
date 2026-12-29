@@ -13,8 +13,8 @@ use storykeep_server::{
 };
 use storykeep_shared::{
     ApiError, BoxDetail, BoxItem, BoxPresence, BoxRole, BoxShare, BoxStyle, CLIENT_ID_HEADER,
-    Connection, ConnectionStatus, ErrorCode, EventTicket, ImageInfo, ItemContent, Me, MemoryBox,
-    PublicUser, ServerEvent, TrashedBox, TrashedItem,
+    Connection, ConnectionStatus, ErrorCode, EventTicket, ImageInfo, ImageUsage, ItemContent,
+    MAX_USER_IMAGE_BYTES, Me, MemoryBox, PublicUser, ServerEvent, TrashedBox, TrashedItem,
 };
 use uuid::Uuid;
 use warp::{
@@ -2055,4 +2055,95 @@ async fn places_on_the_map() {
         .expect(S::OK)
         .json();
     assert!(matches!(i.content, ItemContent::Place { ref name, .. } if name == "Beach"));
+}
+
+#[tokio::test]
+async fn photos_have_a_limit_per_user_and_deleting_for_good_frees_it() {
+    use StatusCode as S;
+    let Some(state) = setup_state().await else {
+        return;
+    };
+    let api = api(state.clone());
+    let (mut owner, owner_me, mut friend, _, b) = shared_box(&api, "contributor").await;
+    let url = format!("/api/boxes/{}", b.id);
+    let size = TINY_PNG.len() as u64;
+    let used = async |c: &mut Client<'_>| -> u64 {
+        let u: ImageUsage = c.get("/api/images/usage").await.expect(S::OK).json();
+        assert_eq!(u.limit, MAX_USER_IMAGE_BYTES);
+        u.used
+    };
+    assert_eq!(used(&mut owner).await, 0);
+    let add = async |c: &mut Client<'_>| -> (ImageInfo, BoxItem) {
+        let img: ImageInfo = c.upload("a.png", TINY_PNG).await.expect(S::CREATED).json();
+        let item = c
+            .post(
+                &format!("{url}/items"),
+                &json!({"kind": "image", "image_id": img.id}),
+            )
+            .await
+            .expect(S::CREATED)
+            .json();
+        (img, item)
+    };
+    let (img, item) = add(&mut owner).await;
+    // As if it had filled the space but for one more of these.
+    let fill = async |bytes: u64| {
+        sqlx::query("UPDATE images SET size_bytes = $2 WHERE id = $1")
+            .bind(img.id)
+            .bind(bytes as i64)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    };
+    fill(MAX_USER_IMAGE_BYTES - size).await;
+    // Two at once: only one still fits.
+    let mut again = Client {
+        api: &api,
+        cookie: owner.cookie.clone(),
+        csrf: true,
+    };
+    let (x, y) = tokio::join!(
+        owner.upload("b.png", TINY_PNG),
+        again.upload("c.png", TINY_PNG)
+    );
+    let mut got = [x.status, y.status];
+    got.sort();
+    assert_eq!(got, [S::CREATED, S::FORBIDDEN]);
+    assert_eq!(used(&mut owner).await, MAX_USER_IMAGE_BYTES);
+    // Everybody has their own.
+    let (theirs, their_item) = add(&mut friend).await;
+    assert_eq!(used(&mut friend).await, size);
+
+    // Deleted it still counts, until it is deleted for good.
+    let gone = format!("{url}/trash/{}", item.id);
+    owner.empty("DELETE", &gone).await.expect(S::NOT_FOUND);
+    owner
+        .empty("DELETE", &format!("{url}/items/{}", item.id))
+        .await
+        .expect(S::NO_CONTENT);
+    assert_eq!(used(&mut owner).await, MAX_USER_IMAGE_BYTES);
+    friend.empty("DELETE", &gone).await.expect(S::FORBIDDEN);
+    owner.empty("DELETE", &gone).await.expect(S::NO_CONTENT);
+    assert_eq!(used(&mut owner).await, size);
+    owner.get(&img.url).await.expect(S::NOT_FOUND);
+    owner
+        .empty("POST", &format!("{url}/items/{}/restore", item.id))
+        .await
+        .expect(S::NOT_FOUND);
+
+    // A whole box, with what friends put in it.
+    let trash = format!("/api/trash/{}", b.id);
+    owner.empty("DELETE", &trash).await.expect(S::NOT_FOUND);
+    owner.empty("DELETE", &url).await.expect(S::NO_CONTENT);
+    friend.empty("DELETE", &trash).await.expect(S::NOT_FOUND);
+    owner.empty("DELETE", &trash).await.expect(S::NO_CONTENT);
+    assert_eq!(used(&mut friend).await, 0);
+    friend.get(&theirs.url).await.expect(S::NOT_FOUND);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM box_items WHERE id = $1")
+        .bind(their_item.id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_ne!(owner_me.id, their_item.author.id);
 }

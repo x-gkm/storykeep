@@ -7,7 +7,7 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContext, EguiTextureHandle, EguiUserTextures, egui};
 use chrono::{DateTime, Utc};
 use storykeep_shared::{
-    BoxItem, CreateItemRequest, ItemContent, ItemSurface, ItemTransform, MemoryBox,
+    BoxItem, CreateItemRequest, ImageUsage, ItemContent, ItemSurface, ItemTransform, MemoryBox,
     ServerEvent, TrashedItem, UpdateItemRequest, limits,
 };
 use uuid::Uuid;
@@ -27,7 +27,7 @@ use crate::lang::{t, tf};
 use crate::map::{self, Picker};
 use crate::panels::{PanelContext, PanelKind, PanelPass, Panels, card, panel_ctx, scroll_area};
 use crate::state::{AppState, OpenBox, Room, Selection, Session, Toasts, Undo};
-use crate::ui::{field_label, kept_for, muted, palette, primary_button, short_date, title};
+use crate::ui::{field_label, kept_for, muted, purge_button, palette, primary_button, short_date, title};
 
 /// Most room a note's text takes on the item card (points): the card doesn't scroll,
 /// the text does when it is longer.
@@ -75,6 +75,10 @@ pub struct ItemsState {
     /// The comment being written, and the item it is for.
     comment: (Option<Uuid>, String),
     commenting: bool,
+    /// How much my photos take up.
+    usage: Option<ImageUsage>,
+    /// Asked whether to delete this for good.
+    confirm_purge: Option<Uuid>,
     /// Sealing the new note as a letter, and until when.
     seal_note: bool,
     letter: When,
@@ -448,6 +452,19 @@ fn handle_item_replies(
                     }
                 }
             }
+            ApiReply::ImageUsage(Ok(usage)) => state.usage = Some(*usage),
+            ApiReply::Purged { box_id, result } => {
+                match result {
+                    Ok(()) => toasts.info(t("Deleted for good")),
+                    Err(e) => toasts.error(tf("Could not delete it: {}", &[e])),
+                }
+                api.load_usage();
+                if let Some(id) = box_id
+                    && state.trash.as_ref().is_some_and(|(b, _)| b == id)
+                {
+                    api.load_box_trash(*id);
+                }
+            }
             ApiReply::PlacesFound(result) => {
                 if let Some(map) = &mut state.map {
                     map.found(result);
@@ -465,6 +482,7 @@ fn handle_item_replies(
                 result,
             } => {
                 state.uploading = None;
+                api.load_usage();
                 match result {
                     Ok(info) => api.create_item(
                         *box_id,
@@ -879,7 +897,12 @@ fn trash_ui(ui: &mut egui::Ui, b: &MemoryBox, p: &mut ItemsUi) {
         }
         return;
     }
-    let Some((id, items)) = &p.state.trash else {
+    let ItemsState {
+        trash,
+        confirm_purge,
+        ..
+    } = &mut *p.state;
+    let Some((id, items)) = trash else {
         return;
     };
     if *id != b.id {
@@ -907,6 +930,9 @@ fn trash_ui(ui: &mut egui::Ui, b: &MemoryBox, p: &mut ItemsUi) {
                 row,
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
+                    if purge_button(ui, confirm_purge, gone.item.id) {
+                        p.api.purge_item(b.id, gone.item.id);
+                    }
                     if ui.small_button(t("Put back")).clicked() {
                         p.api.restore_item(b.id, gone.item.id);
                     }
@@ -1137,7 +1163,7 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
         let uploading = p.state.uploading == Some(b.id);
         if ui
             .add_enabled(!uploading, egui::Button::new(t("Upload Photo\u{2026}")))
-            .on_hover_text(t("PNG, JPEG, WebP or GIF, up to 10 MiB"))
+            .on_hover_text(t("PNG, JPEG, WebP or GIF. Large photos are made smaller."))
             .clicked()
             && let Err(e) = p
                 .api
@@ -1154,5 +1180,22 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
             p.state.map = Some(Picker::default());
         }
     });
+    if let Some(u) = p.state.usage {
+        let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        let text = tf(
+            "Your photos: {} of {} MB",
+            &[
+                &format!("{:.1}", mb(u.used)),
+                &format!("{:.0}", mb(u.limit)),
+            ],
+        );
+        // Nearly full: said louder.
+        let text = if u.used * 10 > u.limit * 9 {
+            egui::RichText::new(text).color(palette::ERROR)
+        } else {
+            muted(text)
+        };
+        ui.label(text.small());
+    }
     trash_ui(ui, b, p);
 }

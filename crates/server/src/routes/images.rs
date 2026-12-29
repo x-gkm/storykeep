@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::TryStreamExt;
-use storykeep_shared::{ALLOWED_IMAGE_TYPES, ImageInfo, MAX_IMAGE_BYTES};
+use sqlx::PgExecutor;
+use storykeep_shared::{
+    ALLOWED_IMAGE_TYPES, ImageInfo, ImageUsage, MAX_IMAGE_BYTES, MAX_USER_IMAGE_BYTES,
+};
 use uuid::Uuid;
 use warp::{
     Filter,
@@ -13,7 +16,7 @@ use warp::{
     reply::Response,
 };
 
-use super::{json_status, run, with_state};
+use super::{json, json_status, run, with_state};
 use crate::{
     auth::{Session, auth, csrf},
     error::{AppError, AppResult},
@@ -24,6 +27,7 @@ use crate::{
 const MULTIPART_OVERHEAD: u64 = 64 * 1024;
 
 pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
+    let usage_state = state.clone();
     let upload = warp::path!("images")
         .and(warp::post())
         .and(csrf())
@@ -38,7 +42,13 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and(auth(state))
         .and_then(|id, s, sess| run(get(s, sess, id)));
 
-    upload.or(get).unify().boxed()
+    let usage = warp::path!("images" / "usage")
+        .and(warp::get())
+        .and(with_state(usage_state.clone()))
+        .and(auth(usage_state))
+        .and_then(|s, sess| run(usage(s, sess)));
+
+    upload.or(usage).unify().or(get).unify().boxed()
 }
 
 /// Reads the `file` field, enforcing `MAX_IMAGE_BYTES`.
@@ -105,25 +115,40 @@ async fn upload(state: AppState, sess: Session, form: FormData) -> AppResult<Res
     let key = format!("images/{id}");
     let size_bytes = data.len() as i64;
 
+    check_room(&state.db, sess.user_id, size_bytes).await?;
     state.storage.put(&key, content_type, data).await?;
-    let insert = sqlx::query!(
-        r#"INSERT INTO images (id, owner_id, s3_key, content_type, size_bytes, width, height)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
-        id,
-        sess.user_id,
-        key,
-        content_type,
-        size_bytes,
-        width,
-        height
-    )
-    .execute(&state.db)
+    let insert = async {
+        // One upload of a user at a time from here, or two could both fit into the same room.
+        let mut tx = state.db.begin().await?;
+        sqlx::query!(
+            "SELECT id FROM users WHERE id = $1 FOR UPDATE",
+            sess.user_id
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        check_room(&mut *tx, sess.user_id, size_bytes).await?;
+        sqlx::query!(
+            r#"INSERT INTO images (id, owner_id, s3_key, content_type, size_bytes, width, height)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
+            id,
+            sess.user_id,
+            key,
+            content_type,
+            size_bytes,
+            width,
+            height
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<_, AppError>(())
+    }
     .await;
     if let Err(e) = insert {
         if let Err(del) = state.storage.delete(&key).await {
             tracing::warn!(error = ?del, key, "failed to clean up orphaned object");
         }
-        return Err(e.into());
+        return Err(e);
     }
 
     let info = ImageInfo {
@@ -194,34 +219,67 @@ pub async fn gc_orphans(state: &AppState, min_age: Duration) -> AppResult<u64> {
     .await?;
     let mut n = 0;
     for id in ids {
-        // Locked until the row is gone, so nothing starts using the image meanwhile.
-        let mut tx = state.db.begin().await?;
-        let key = sqlx::query_scalar!(
-            r#"SELECT o.s3_key FROM images o WHERE o.id = $1 FOR UPDATE SKIP LOCKED"#,
-            id
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(key) = key else { continue };
-        // Again, now that it is locked: it may have been put in a box since.
-        let used = sqlx::query_scalar!(
-            r#"SELECT EXISTS (SELECT 1 FROM box_items WHERE image_id = $1) AS "e!""#,
-            id
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if used {
-            continue;
-        }
-        if let Err(e) = state.storage.delete(&key).await {
-            tracing::warn!(error = ?e, key, "failed to delete orphaned image object");
-            continue;
-        }
-        sqlx::query!("DELETE FROM images WHERE id = $1", id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        n += 1;
+        n += u64::from(remove_unused(state, id).await?);
     }
     Ok(n)
+}
+
+/// Deletes an image, object and row, unless something still uses it. False if it is still
+/// there: used, being worked on, or the store failed (then the hourly clean-up tries again).
+pub async fn remove_unused(state: &AppState, id: Uuid) -> AppResult<bool> {
+    // Locked until the row is gone, so nothing starts using the image meanwhile.
+    let mut tx = state.db.begin().await?;
+    let key = sqlx::query_scalar!(
+        r#"SELECT o.s3_key FROM images o WHERE o.id = $1 FOR UPDATE SKIP LOCKED"#,
+        id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    // Now that it is locked: it may have been put in a box since.
+    let used = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM box_items WHERE image_id = $1) AS "e!""#,
+        id
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if used {
+        return Ok(false);
+    }
+    if let Err(e) = state.storage.delete(&key).await {
+        tracing::warn!(error = ?e, key, "failed to delete orphaned image object");
+        return Ok(false);
+    }
+    sqlx::query!("DELETE FROM images WHERE id = $1", id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+async fn used_bytes(db: impl PgExecutor<'_>, user: Uuid) -> AppResult<u64> {
+    let used = sqlx::query_scalar!(
+        r#"SELECT COALESCE(sum(size_bytes), 0)::bigint AS "used!" FROM images WHERE owner_id = $1"#,
+        user
+    )
+    .fetch_one(db)
+    .await?;
+    Ok(used as u64)
+}
+
+/// Fails if `more` bytes don't fit into what `user` may still upload.
+async fn check_room(db: impl PgExecutor<'_>, user: Uuid, more: i64) -> AppResult<()> {
+    if used_bytes(db, user).await? + more as u64 > MAX_USER_IMAGE_BYTES {
+        return Err(AppError::forbidden("your space for photos is full"));
+    }
+    Ok(())
+}
+
+async fn usage(state: AppState, sess: Session) -> AppResult<Response> {
+    Ok(json(&ImageUsage {
+        used: used_bytes(&state.db, sess.user_id).await?,
+        limit: MAX_USER_IMAGE_BYTES,
+    }))
 }

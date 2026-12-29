@@ -9,7 +9,7 @@ use storykeep_shared::{
 use uuid::Uuid;
 use warp::{Filter, filters::BoxedFilter, http::StatusCode, reply::Response};
 
-use super::{boxes, json, json_body, json_status, no_content, run, with_state};
+use super::{boxes, images, json, json_body, json_status, no_content, run, with_state};
 use crate::{
     auth::{Session, auth, csrf},
     error::{AppError, AppResult},
@@ -272,10 +272,19 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and(warp::delete())
         .and(csrf())
         .and(with_state(state.clone()))
-        .and(auth(state))
+        .and(auth(state.clone()))
         .and_then(|bid, iid, cid, s, sess| run(uncomment(s, sess, bid, iid, cid)));
 
+    let purge = warp::path!("boxes" / Uuid / "trash" / Uuid)
+        .and(warp::delete())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|bid, iid, s, sess| run(purge(s, sess, bid, iid)));
+
     let extras = trash
+        .or(purge)
+        .unify()
         .or(open)
         .unify()
         .or(restore)
@@ -605,6 +614,35 @@ async fn trash(state: AppState, sess: Session, box_id: Uuid) -> AppResult<Respon
     }
     items.sort_by_key(|t| std::cmp::Reverse(t.deleted_at));
     Ok(json(&items))
+}
+
+/// Deletes a deleted item for good, its picture too: that frees its uploader's space.
+async fn purge(state: AppState, sess: Session, box_id: Uuid, item_id: Uuid) -> AppResult<Response> {
+    let role = boxes::role_inside(&state.db, box_id, sess.user_id).await?;
+    let item = sqlx::query!(
+        r#"SELECT author_id, image_id FROM box_items
+           WHERE id = $1 AND box_id = $2 AND deleted_at IS NOT NULL"#,
+        item_id,
+        box_id
+    )
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    if !role.can_edit_item(item.author_id == sess.user_id) {
+        return Err(AppError::forbidden(
+            "you may not change this item in this box",
+        ));
+    }
+    sqlx::query!(
+        "DELETE FROM box_items WHERE id = $1 AND deleted_at IS NOT NULL",
+        item_id
+    )
+    .execute(&state.db)
+    .await?;
+    if let Some(image) = item.image_id {
+        images::remove_unused(&state, image).await?;
+    }
+    Ok(no_content())
 }
 
 /// Puts a deleted item back where it was.

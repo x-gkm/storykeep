@@ -19,6 +19,10 @@ pub const API_PREFIX: &str = "/api";
 /// Max accepted image upload size in bytes (10 MiB).
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
+/// How much one user's images may take up in all (100 MiB). Deleted ones count until they
+/// are deleted for good.
+pub const MAX_USER_IMAGE_BYTES: u64 = 100 * 1024 * 1024;
+
 /// Image content types the server accepts.
 pub const ALLOWED_IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
 
@@ -671,6 +675,13 @@ pub struct CommentRequest {
 pub struct TrashedItem {
     pub item: BoxItem,
     pub deleted_at: DateTime<Utc>,
+}
+
+/// `GET /api/images/usage`: how much my images take up, and may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageUsage {
+    pub used: u64,
+    pub limit: u64,
 }
 
 /// A deleted box of mine that can still be put back (`GET /api/trash`).

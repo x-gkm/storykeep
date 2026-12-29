@@ -10,7 +10,8 @@ use uuid::Uuid;
 use warp::{Filter, filters::BoxedFilter, http::StatusCode, reply::Response};
 
 use super::{
-    connections::are_connected, items, json, json_body, json_status, no_content, run, with_state,
+    connections::are_connected, images, items, json, json_body, json_status, no_content, run,
+    with_state,
 };
 use crate::{
     auth::{Session, auth, csrf},
@@ -231,6 +232,13 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and(auth(state.clone()))
         .and_then(|s, sess| run(trash(s, sess)));
 
+    let purge = warp::path!("trash" / Uuid)
+        .and(warp::delete())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|id, s, sess| run(purge(s, sess, id)));
+
     let restore = warp::path!("boxes" / Uuid / "restore")
         .and(warp::post())
         .and(csrf())
@@ -281,6 +289,8 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .or(open)
         .unify()
         .or(trash)
+        .unify()
+        .or(purge)
         .unify()
         .or(restore)
         .unify()
@@ -511,6 +521,37 @@ async fn trash(state: AppState, sess: Session) -> AppResult<Response> {
     .fetch_all(&state.db)
     .await?;
     Ok(json(&boxes))
+}
+
+/// Deletes a deleted box for good, with everything in it.
+async fn purge(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
+    let mut tx = state.db.begin().await?;
+    let pictures = sqlx::query_scalar!(
+        r#"SELECT DISTINCT i.image_id AS "id!" FROM box_items i
+           JOIN memory_boxes b ON b.id = i.box_id
+           WHERE b.id = $1 AND b.owner_id = $2 AND b.deleted_at IS NOT NULL
+             AND i.image_id IS NOT NULL"#,
+        id,
+        sess.user_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let deleted = sqlx::query!(
+        "DELETE FROM memory_boxes WHERE id = $1 AND owner_id = $2 AND deleted_at IS NOT NULL",
+        id,
+        sess.user_id
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    if deleted == 0 {
+        return Err(AppError::NotFound);
+    }
+    for picture in pictures {
+        images::remove_unused(&state, picture).await?;
+    }
+    Ok(no_content())
 }
 
 /// Puts a deleted box back, with everything in it and everybody it was shared with.

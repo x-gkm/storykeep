@@ -57,6 +57,8 @@ pub struct UiToggles {
     trash: Option<Vec<TrashedBox>>,
     /// The list of my boxes in the menu is folded away.
     boxes_folded: bool,
+    /// Asked whether to delete this box for good.
+    confirm_purge: Option<Uuid>,
 }
 
 /// Puts another box on the table: whatever was open is shut.
@@ -314,7 +316,11 @@ fn hear_trash(mut replies: MessageReader<ApiReply>, mut toggles: ResMut<UiToggle
         match reply {
             ApiReply::Trash(Ok(boxes)) => toggles.trash = Some(boxes.clone()),
             ApiReply::Trash(Err(_)) => toggles.trash_open = false,
-            ApiReply::BoxRestored(_) | ApiReply::BoxDeleted { .. } if toggles.trash_open => {
+            ApiReply::BoxRestored(_)
+            | ApiReply::BoxDeleted { .. }
+            | ApiReply::Purged { box_id: None, .. }
+                if toggles.trash_open =>
+            {
                 api.load_trash()
             }
             _ => {}
@@ -496,7 +502,13 @@ fn logo_and_menu(
                         }
                     }
                     if toggles.trash_open {
-                        trash_ui(ui, toggles.trash.as_deref(), &api);
+                        let toggles = &mut *toggles;
+                        trash_ui(
+                            ui,
+                            toggles.trash.as_deref(),
+                            &mut toggles.confirm_purge,
+                            &api,
+                        );
                     }
                     ui.separator();
                     let other = lang::get().other();
@@ -677,7 +689,12 @@ fn vignette(mut contexts: EguiContexts) -> Result {
 }
 
 /// The boxes I deleted, in the menu.
-fn trash_ui(ui: &mut egui::Ui, boxes: Option<&[TrashedBox]>, api: &Api) {
+fn trash_ui(
+    ui: &mut egui::Ui,
+    boxes: Option<&[TrashedBox]>,
+    confirm: &mut Option<Uuid>,
+    api: &Api,
+) {
     let Some(boxes) = boxes else {
         ui.spinner();
         return;
@@ -696,10 +713,31 @@ fn trash_ui(ui: &mut egui::Ui, boxes: Option<&[TrashedBox]>, api: &Api) {
                     if ui.small_button(t("Put back")).clicked() {
                         api.restore_box(b.id);
                     }
+                    if purge_button(ui, confirm, b.id) {
+                        api.purge_box(b.id);
+                    }
                 });
             }
         });
     ui.label(muted(kept_for()).small());
+}
+
+/// Deletes something in the trash for good, asking once more. True when it should.
+pub fn purge_button(ui: &mut egui::Ui, asked: &mut Option<Uuid>, id: Uuid) -> bool {
+    let sure = *asked == Some(id);
+    let text = if sure {
+        egui::RichText::new(t("Sure?")).color(palette::ERROR)
+    } else {
+        muted("\u{00d7}")
+    };
+    let clicked = ui
+        .add(egui::Button::new(text).small())
+        .on_hover_text(t("Delete for good"))
+        .clicked();
+    if clicked {
+        *asked = (!sure).then_some(id);
+    }
+    clicked && sure
 }
 
 /// How long deleted things are kept.
