@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.id FROM memory_boxes b\n           LEFT JOIN box_shares s ON s.box_id = b.id AND s.user_id = $2\n           WHERE b.id = ANY($1) AND b.deleted_at IS NULL\n             AND (b.owner_id = $2 OR s.user_id IS NOT NULL)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memory_boxes",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e874afd650ca6606230287ef2337c5fb2f92c82352e0f4cbc90bfc7dc3ebbe2b"
+}

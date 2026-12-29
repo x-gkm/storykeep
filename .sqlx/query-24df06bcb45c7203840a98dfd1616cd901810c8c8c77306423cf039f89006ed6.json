@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.id, b.name, b.deleted_at AS \"deleted_at!\",\n                  (SELECT count(*) FROM box_items i\n                   WHERE i.box_id = b.id AND i.deleted_at IS NULL) AS \"item_count!\"\n           FROM memory_boxes b\n           WHERE b.owner_id = $1 AND b.deleted_at IS NOT NULL\n           ORDER BY b.deleted_at DESC, b.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memory_boxes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_boxes",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "deleted_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "memory_boxes",
+            "name": "deleted_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "item_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "24df06bcb45c7203840a98dfd1616cd901810c8c8c77306423cf039f89006ed6"
+}

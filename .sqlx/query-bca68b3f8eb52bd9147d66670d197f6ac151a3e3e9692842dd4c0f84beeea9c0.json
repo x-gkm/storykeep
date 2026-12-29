@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT b.id, b.owner_id, u.display_name AS owner_display_name, b.name, b.style,\n                  b.appearance AS \"appearance: Json<Appearance>\",\n                  (SELECT count(*) FROM box_items i WHERE i.box_id = b.id) AS \"item_count!\",\n                  p.placement AS \"placement?: Json<BoxPlacement>\",\n                  s.role AS \"share_role?\",\n                  b.created_at, b.updated_at\n           FROM memory_boxes b JOIN users u ON u.id = b.owner_id\n           LEFT JOIN box_placements p ON p.box_id = b.id AND p.user_id = $2\n           LEFT JOIN box_shares s ON s.box_id = b.id AND s.user_id = $2\n           WHERE b.id = $1 AND (b.owner_id = $2 OR s.user_id IS NOT NULL)",
+  "query": "SELECT b.id, b.owner_id, u.display_name AS owner_display_name, b.name, b.style,\n                  b.appearance AS \"appearance: Json<Appearance>\",\n                  (SELECT count(*) FROM box_items i WHERE i.box_id = b.id AND i.deleted_at IS NULL) AS \"item_count!\",\n                  p.placement AS \"placement?: Json<BoxPlacement>\",\n                  s.role AS \"share_role?\",\n                  b.created_at, b.updated_at\n           FROM memory_boxes b JOIN users u ON u.id = b.owner_id\n           LEFT JOIN box_placements p ON p.box_id = b.id AND p.user_id = $2\n           LEFT JOIN box_shares s ON s.box_id = b.id AND s.user_id = $2\n           WHERE b.id = $1 AND b.deleted_at IS NULL\n             AND (b.owner_id = $2 OR s.user_id IS NOT NULL)",
   "describe": {
     "columns": [
       {
@@ -140,5 +140,5 @@
       false
     ]
   },
-  "hash": "24eb46b3cf84b91e815e49915e9da0149007f848644ef117ce8485030350116b"
+  "hash": "bca68b3f8eb52bd9147d66670d197f6ac151a3e3e9692842dd4c0f84beeea9c0"
 }

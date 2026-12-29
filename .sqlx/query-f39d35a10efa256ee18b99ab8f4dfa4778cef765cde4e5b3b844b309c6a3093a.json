@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM memory_boxes WHERE id = $1 AND owner_id = $2",
+  "query": "UPDATE memory_boxes SET deleted_at = now() WHERE id = $1 AND owner_id = $2",
   "describe": {
     "columns": [],
     "parameters": {
@@ -11,5 +11,5 @@
     },
     "nullable": []
   },
-  "hash": "7ab8474a5fabf268aec0d97b3e376900b7192683fe4987e6a6a804effb6eed35"
+  "hash": "f39d35a10efa256ee18b99ab8f4dfa4778cef765cde4e5b3b844b309c6a3093a"
 }

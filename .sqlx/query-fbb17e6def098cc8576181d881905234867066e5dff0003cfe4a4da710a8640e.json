@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT b.owner_id, s.role AS \"share_role?\" FROM memory_boxes b\n           LEFT JOIN box_shares s ON s.box_id = b.id AND s.user_id = $2\n           WHERE b.id = $1 AND (b.owner_id = $2 OR s.user_id IS NOT NULL)",
+  "query": "SELECT b.owner_id, s.role AS \"share_role?\" FROM memory_boxes b\n           LEFT JOIN box_shares s ON s.box_id = b.id AND s.user_id = $2\n           WHERE b.id = $1 AND b.deleted_at IS NULL\n             AND (b.owner_id = $2 OR s.user_id IS NOT NULL)",
   "describe": {
     "columns": [
       {
@@ -37,5 +37,5 @@
       true
     ]
   },
-  "hash": "a49ce992865ea98dbb66c49792df3b1dc9aef6aaf1761ec11af0adcd65a0cec6"
+  "hash": "fbb17e6def098cc8576181d881905234867066e5dff0003cfe4a4da710a8640e"
 }

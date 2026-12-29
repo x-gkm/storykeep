@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgExecutor, PgPool, types::Json};
 use storykeep_shared::{
     Appearance, BoxDetail, BoxPlacement, BoxRole, BoxShare, BoxStyle, CreateBoxRequest, MemoryBox,
-    PublicUser, ServerEvent, ShareRequest, UpdateBoxRequest,
+    PublicUser, ServerEvent, ShareRequest, TrashedBox, UpdateBoxRequest, limits,
 };
 use uuid::Uuid;
 use warp::{Filter, filters::BoxedFilter, http::StatusCode, reply::Response};
@@ -79,14 +79,15 @@ pub async fn load_visible(db: &PgPool, id: Uuid, me: Uuid) -> AppResult<MemoryBo
         BoxRow,
         r#"SELECT b.id, b.owner_id, u.display_name AS owner_display_name, b.name, b.style,
                   b.appearance AS "appearance: Json<Appearance>",
-                  (SELECT count(*) FROM box_items i WHERE i.box_id = b.id) AS "item_count!",
+                  (SELECT count(*) FROM box_items i WHERE i.box_id = b.id AND i.deleted_at IS NULL) AS "item_count!",
                   p.placement AS "placement?: Json<BoxPlacement>",
                   s.role AS "share_role?",
                   b.created_at, b.updated_at
            FROM memory_boxes b JOIN users u ON u.id = b.owner_id
            LEFT JOIN box_placements p ON p.box_id = b.id AND p.user_id = $2
            LEFT JOIN box_shares s ON s.box_id = b.id AND s.user_id = $2
-           WHERE b.id = $1 AND (b.owner_id = $2 OR s.user_id IS NOT NULL)"#,
+           WHERE b.id = $1 AND b.deleted_at IS NULL
+             AND (b.owner_id = $2 OR s.user_id IS NOT NULL)"#,
         id,
         me
     )
@@ -106,7 +107,8 @@ pub async fn role(db: impl PgExecutor<'_>, id: Uuid, me: Uuid) -> AppResult<BoxR
     let row = sqlx::query!(
         r#"SELECT b.owner_id, s.role AS "share_role?" FROM memory_boxes b
            LEFT JOIN box_shares s ON s.box_id = b.id AND s.user_id = $2
-           WHERE b.id = $1 AND (b.owner_id = $2 OR s.user_id IS NOT NULL)"#,
+           WHERE b.id = $1 AND b.deleted_at IS NULL
+             AND (b.owner_id = $2 OR s.user_id IS NOT NULL)"#,
         id,
         me
     )
@@ -181,6 +183,19 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and(auth(state.clone()))
         .and_then(|id, s, sess| run(delete(s, sess, id)));
 
+    let trash = warp::path!("trash")
+        .and(warp::get())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|s, sess| run(trash(s, sess)));
+
+    let restore = warp::path!("boxes" / Uuid / "restore")
+        .and(warp::post())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|id, s, sess| run(restore(s, sess, id)));
+
     let share = warp::path!("boxes" / Uuid / "shares" / Uuid)
         .and(warp::put())
         .and(csrf())
@@ -219,6 +234,10 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .unify()
         .or(delete)
         .unify()
+        .or(trash)
+        .unify()
+        .or(restore)
+        .unify()
         .or(share)
         .unify()
         .or(unshare)
@@ -236,14 +255,14 @@ async fn list(state: AppState, sess: Session) -> AppResult<Response> {
         BoxRow,
         r#"SELECT b.id, b.owner_id, u.display_name AS owner_display_name, b.name, b.style,
                   b.appearance AS "appearance: Json<Appearance>",
-                  (SELECT count(*) FROM box_items i WHERE i.box_id = b.id) AS "item_count!",
+                  (SELECT count(*) FROM box_items i WHERE i.box_id = b.id AND i.deleted_at IS NULL) AS "item_count!",
                   p.placement AS "placement?: Json<BoxPlacement>",
                   s.role AS "share_role?",
                   b.created_at, b.updated_at
            FROM memory_boxes b JOIN users u ON u.id = b.owner_id
            LEFT JOIN box_placements p ON p.box_id = b.id AND p.user_id = $1
            LEFT JOIN box_shares s ON s.box_id = b.id AND s.user_id = $1
-           WHERE b.owner_id = $1 OR s.user_id IS NOT NULL
+           WHERE b.deleted_at IS NULL AND (b.owner_id = $1 OR s.user_id IS NOT NULL)
            ORDER BY b.created_at, b.id"#,
         me
     )
@@ -358,12 +377,13 @@ async fn update(
     Ok(json(&memory_box))
 }
 
+/// Off everybody's table, but the owner can put it back for a while (see [`restore`]).
 async fn delete(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
     let me = sess.user_id;
     require_owner(&state.db, id, me).await?;
     let members = members(&state.db, id).await?;
     sqlx::query!(
-        "DELETE FROM memory_boxes WHERE id = $1 AND owner_id = $2",
+        "UPDATE memory_boxes SET deleted_at = now() WHERE id = $1 AND owner_id = $2",
         id,
         me
     )
@@ -373,6 +393,65 @@ async fn delete(state: AppState, sess: Session, id: Uuid) -> AppResult<Response>
         .events
         .publish(members, &ServerEvent::Boxes, sess.client);
     Ok(no_content())
+}
+
+/// The caller's deleted boxes, last deleted first.
+async fn trash(state: AppState, sess: Session) -> AppResult<Response> {
+    let boxes = sqlx::query_as!(
+        TrashedBox,
+        r#"SELECT b.id, b.name, b.deleted_at AS "deleted_at!",
+                  (SELECT count(*) FROM box_items i
+                   WHERE i.box_id = b.id AND i.deleted_at IS NULL) AS "item_count!"
+           FROM memory_boxes b
+           WHERE b.owner_id = $1 AND b.deleted_at IS NOT NULL
+           ORDER BY b.deleted_at DESC, b.id"#,
+        sess.user_id
+    )
+    .fetch_all(&state.db)
+    .await?;
+    Ok(json(&boxes))
+}
+
+/// Puts a deleted box back, with everything in it and everybody it was shared with.
+async fn restore(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
+    let restored = sqlx::query!(
+        r#"UPDATE memory_boxes SET deleted_at = NULL
+           WHERE id = $1 AND owner_id = $2 AND deleted_at IS NOT NULL"#,
+        id,
+        sess.user_id
+    )
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if restored == 0 {
+        return Err(AppError::NotFound);
+    }
+    let memory_box = load_visible(&state.db, id, sess.user_id).await?;
+    state.events.publish(
+        members(&state.db, id).await?,
+        &ServerEvent::Boxes,
+        sess.client,
+    );
+    Ok(json(&memory_box))
+}
+
+/// Removes for good what was deleted more than `limits::TRASH_DAYS` ago (the pictures
+/// go with the next `images::gc_orphans`).
+pub async fn empty_trash(state: &AppState) -> AppResult<u64> {
+    let days = limits::TRASH_DAYS as i32;
+    let items = sqlx::query!(
+        "DELETE FROM box_items WHERE deleted_at < now() - make_interval(days => $1)",
+        days
+    )
+    .execute(&state.db)
+    .await?;
+    let boxes = sqlx::query!(
+        "DELETE FROM memory_boxes WHERE deleted_at < now() - make_interval(days => $1)",
+        days
+    )
+    .execute(&state.db)
+    .await?;
+    Ok(items.rows_affected() + boxes.rows_affected())
 }
 
 /// Shares the box with a friend, or changes what they may do in it.

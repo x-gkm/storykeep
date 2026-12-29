@@ -20,13 +20,18 @@ use std::time::Duration;
 pub use routes::{api, app};
 pub use state::AppState;
 
-/// Spawns periodic maintenance: expired-session cleanup and orphaned-image GC.
+/// Spawns periodic maintenance: expired-session cleanup, emptying the trash and orphaned-image GC.
 pub fn spawn_background_tasks(state: AppState) {
     auth::session::spawn_cleanup(state.db.clone(), Duration::from_secs(15 * 60));
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
         loop {
             interval.tick().await;
+            match routes::boxes::empty_trash(&state).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(deleted = n, "emptied the trash"),
+                Err(e) => tracing::warn!(error = %e, "emptying the trash failed"),
+            }
             match routes::images::gc_orphans(&state, Duration::from_secs(24 * 60 * 60)).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(deleted = n, "removed orphaned images"),

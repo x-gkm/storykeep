@@ -120,6 +120,18 @@ pub fn caption(s: &str) -> AppResult<String> {
     Ok(s.to_owned())
 }
 
+/// Trimmed, not empty.
+pub fn comment(s: &str) -> AppResult<String> {
+    let s = s.trim();
+    if !(1..=limits::COMMENT_MAX).contains(&char_len(s)) {
+        return Err(AppError::bad_request(format!(
+            "comment must be 1 to {} characters",
+            limits::COMMENT_MAX
+        )));
+    }
+    Ok(s.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

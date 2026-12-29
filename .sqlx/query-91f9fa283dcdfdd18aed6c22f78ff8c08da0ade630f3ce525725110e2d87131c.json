@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE box_items SET transform = $3 WHERE id = $2 AND box_id = $1",
+  "query": "UPDATE box_items SET transform = $3 WHERE id = $2 AND box_id = $1 AND deleted_at IS NULL",
   "describe": {
     "columns": [],
     "parameters": {
@@ -12,5 +12,5 @@
     },
     "nullable": []
   },
-  "hash": "9583ee1a257a1f2e6a8169b8304825a7b044c4970672de5893b0d7f9c8b0ebac"
+  "hash": "91f9fa283dcdfdd18aed6c22f78ff8c08da0ade630f3ce525725110e2d87131c"
 }

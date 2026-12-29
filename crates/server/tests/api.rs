@@ -7,14 +7,14 @@ use serde_json::{Value, json};
 use storykeep_server::{
     AppState, api,
     config::{DEFAULT_MAX_CONNECTIONS, S3Config},
-    routes::images::gc_orphans,
+    routes::{boxes::empty_trash, images::gc_orphans},
     state::connect_db,
     storage::Storage,
 };
 use storykeep_shared::{
-    ApiError, BoxDetail, BoxItem, BoxRole, BoxShare, BoxStyle, CLIENT_ID_HEADER, Connection,
-    ConnectionStatus, ErrorCode, EventTicket, ImageInfo, ItemContent, Me, MemoryBox, PublicUser,
-    ServerEvent,
+    ApiError, BoxDetail, BoxItem, BoxPresence, BoxRole, BoxShare, BoxStyle, CLIENT_ID_HEADER,
+    Connection, ConnectionStatus, ErrorCode, EventTicket, ImageInfo, ItemContent, Me, MemoryBox,
+    PublicUser, ServerEvent, TrashedBox, TrashedItem,
 };
 use uuid::Uuid;
 use warp::{
@@ -1582,5 +1582,275 @@ async fn edits_at_the_same_time_do_not_overwrite_each_other() {
     assert_eq!(
         (both.name.as_str(), both.style),
         ("New name", BoxStyle::Chest)
+    );
+}
+
+/// An owner and a friend, connected, and a box shared with the friend as `role`.
+async fn shared_box<'a>(api: &'a Api, role: &str) -> (Client<'a>, Me, Client<'a>, Me, MemoryBox) {
+    let p = prefix();
+    let (mut owner, owner_me) = Client::register(api, &p, "olivia").await;
+    let (mut friend, friend_me) = Client::register(api, &p, "fred").await;
+    connect(&mut owner, &mut friend, &format!("{p} fred")).await;
+    let b = owner.create_box("Shared").await;
+    owner
+        .put(
+            &format!("/api/boxes/{}/shares/{}", b.id, friend_me.id),
+            &json!({ "role": role }),
+        )
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    (owner, owner_me, friend, friend_me, b)
+}
+
+async fn note(c: &mut Client<'_>, b: &MemoryBox, title: &str) -> BoxItem {
+    c.post(
+        &format!("/api/boxes/{}/items", b.id),
+        &json!({"kind": "note", "title": title, "body": ""}),
+    )
+    .await
+    .expect(StatusCode::CREATED)
+    .json()
+}
+
+#[tokio::test]
+async fn hearts_and_comments() {
+    use StatusCode as S;
+    let api = setup_or_skip!();
+    let (mut owner, owner_me, mut friend, friend_me, b) = shared_box(&api, "viewer").await;
+    let n = note(&mut owner, &b, "n").await;
+    assert!(n.hearts.is_empty() && n.comments.is_empty());
+    let url = format!("/api/boxes/{}/items/{}", b.id, n.id);
+    let (heart, comments) = (format!("{url}/heart"), format!("{url}/comments"));
+
+    // Even whoever may only look can give a heart, once; but not comment.
+    friend.empty("PUT", &heart).await.expect(S::OK);
+    let i: BoxItem = friend.empty("PUT", &heart).await.expect(S::OK).json();
+    assert_eq!(
+        i.hearts.iter().map(|u| u.id).collect::<Vec<_>>(),
+        [friend_me.id]
+    );
+    assert_eq!(i.updated_at, n.updated_at, "not an edit");
+    let hi = json!({"body": " Hi "});
+    friend.post(&comments, &hi).await.expect(S::FORBIDDEN);
+
+    let share = format!("/api/boxes/{}/shares/{}", b.id, friend_me.id);
+    owner
+        .put(&share, &json!({"role": "contributor"}))
+        .await
+        .expect(S::NO_CONTENT);
+    friend
+        .post(&comments, &json!({"body": "  "}))
+        .await
+        .expect(S::BAD_REQUEST);
+    friend
+        .post(&comments, &json!({"body": "x".repeat(501)}))
+        .await
+        .expect(S::BAD_REQUEST);
+    friend.post(&comments, &hi).await.expect(S::OK);
+    let i: BoxItem = owner
+        .post(&comments, &json!({"body": "Hello"}))
+        .await
+        .expect(S::OK)
+        .json();
+    let said: Vec<_> = i
+        .comments
+        .iter()
+        .map(|c| (c.author.id, c.body.as_str()))
+        .collect();
+    assert_eq!(said, [(friend_me.id, "Hi"), (owner_me.id, "Hello")]);
+    // They come with the box, too.
+    let d: BoxDetail = friend
+        .get(&format!("/api/boxes/{}", b.id))
+        .await
+        .expect(S::OK)
+        .json();
+    assert_eq!(d.items, vec![i.clone()]);
+
+    // One's own comment, or anybody's for the owner.
+    let (hi, hello) = (i.comments[0].id, i.comments[1].id);
+    friend
+        .empty("DELETE", &format!("{comments}/{hello}"))
+        .await
+        .expect(S::FORBIDDEN);
+    owner
+        .empty("DELETE", &format!("{comments}/{hi}"))
+        .await
+        .expect(S::OK);
+    let i: BoxItem = friend.empty("DELETE", &heart).await.expect(S::OK).json();
+    assert!(i.hearts.is_empty());
+    assert_eq!(i.comments.len(), 1);
+
+    // Strangers see nothing.
+    let (mut eve, _) = Client::register(&api, &prefix(), "eve").await;
+    eve.empty("PUT", &heart).await.expect(S::NOT_FOUND);
+    eve.post(&comments, &json!({"body": "x"}))
+        .await
+        .expect(S::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn deleted_things_can_be_put_back() {
+    use StatusCode as S;
+    let Some(state) = setup_state().await else {
+        return;
+    };
+    let api = api(state.clone());
+    let (mut owner, _, mut friend, _, b) = shared_box(&api, "contributor").await;
+    let url = format!("/api/boxes/{}", b.id);
+    let (a, f) = (
+        note(&mut owner, &b, "a").await,
+        note(&mut friend, &b, "f").await,
+    );
+    for i in [&a, &f] {
+        let item = format!("{url}/items/{}", i.id);
+        owner.empty("DELETE", &item).await.expect(S::NO_CONTENT);
+        // Gone for everything but the trash.
+        owner.empty("DELETE", &item).await.expect(S::NOT_FOUND);
+        owner
+            .patch(&item, &json!({"body": "x"}))
+            .await
+            .expect(S::NOT_FOUND);
+        owner
+            .put(
+                &format!("{item}/transform"),
+                &json!({"x": 0.1, "y": 0.0, "rotation": 0.0, "scale": 1.0, "layer": 1}),
+            )
+            .await
+            .expect(S::NOT_FOUND);
+    }
+    let d: BoxDetail = owner.get(&url).await.expect(S::OK).json();
+    assert!(d.items.is_empty());
+    assert_eq!(d.memory_box.item_count, 0);
+
+    let trash = format!("{url}/trash");
+    let ids = |r: Resp| -> Vec<Uuid> {
+        r.json::<Vec<TrashedItem>>()
+            .iter()
+            .map(|t| t.item.id)
+            .collect()
+    };
+    assert_eq!(ids(owner.get(&trash).await), [f.id, a.id]);
+    // Only their own for a contributor.
+    assert_eq!(ids(friend.get(&trash).await), [f.id]);
+    friend
+        .empty("POST", &format!("{url}/items/{}/restore", a.id))
+        .await
+        .expect(S::FORBIDDEN);
+    let back: BoxItem = friend
+        .empty("POST", &format!("{url}/items/{}/restore", f.id))
+        .await
+        .expect(S::OK)
+        .json();
+    assert_eq!(back, f);
+
+    // The whole box: off both tables, and back with its contents and shares.
+    friend
+        .empty("POST", &format!("{url}/restore"))
+        .await
+        .expect(S::NOT_FOUND);
+    owner.empty("DELETE", &url).await.expect(S::NO_CONTENT);
+    for c in [&mut owner, &mut friend] {
+        c.get(&url).await.expect(S::NOT_FOUND);
+        let list: Vec<MemoryBox> = c.get("/api/boxes").await.expect(S::OK).json();
+        assert!(list.is_empty());
+    }
+    let t: Vec<TrashedBox> = owner.get("/api/trash").await.expect(S::OK).json();
+    assert_eq!((t.len(), t[0].id, t[0].item_count), (1, b.id, 1));
+    let t: Vec<TrashedBox> = friend.get("/api/trash").await.expect(S::OK).json();
+    assert!(t.is_empty());
+    friend
+        .empty("POST", &format!("{url}/restore"))
+        .await
+        .expect(S::NOT_FOUND);
+    owner
+        .empty("POST", &format!("{url}/restore"))
+        .await
+        .expect(S::OK);
+    let d: BoxDetail = friend.get(&url).await.expect(S::OK).json();
+    assert_eq!(d.items, vec![f.clone()]);
+
+    // After a month it is gone for good; what is newer stays.
+    let age = async |days: i32| {
+        sqlx::query(
+            "UPDATE box_items SET deleted_at = now() - make_interval(days => $2) WHERE id = $1",
+        )
+        .bind(a.id)
+        .bind(days)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        empty_trash(&state).await.unwrap();
+    };
+    age(29).await;
+    assert_eq!(ids(owner.get(&trash).await), [a.id]);
+    age(31).await;
+    assert!(ids(owner.get(&trash).await).is_empty());
+}
+
+#[tokio::test]
+async fn who_has_a_box_open() {
+    use StatusCode as S;
+    let api = setup_or_skip!();
+    let (mut owner, _, mut friend, friend_me, b) = shared_box(&api, "viewer").await;
+    let private = owner.create_box("Private").await;
+    // No event socket, no presence.
+    friend
+        .put("/api/presence", &json!({ "box_id": b.id }))
+        .await
+        .expect(S::BAD_REQUEST);
+
+    let mut socks = Vec::new();
+    for c in [&mut owner, &mut friend] {
+        let t: EventTicket = c
+            .empty("POST", "/api/events/ticket")
+            .await
+            .expect(S::OK)
+            .json();
+        let mut ws = warp::test::ws()
+            .path(&format!("/api/events/socket?ticket={}", t.ticket))
+            .handshake(api.clone())
+            .await
+            .expect("socket");
+        let ServerEvent::Hello { client_id } = next_event(&mut ws).await else {
+            panic!("no hello");
+        };
+        socks.push((ws, client_id.to_string()));
+    }
+    let (mut friend_ws, friend_tab) = socks.pop().unwrap();
+    let (mut owner_ws, _) = socks.pop().unwrap();
+    let open = |c: &Client<'_>, tab: &str, id: Uuid| {
+        c.req("PUT", "/api/presence")
+            .header(CLIENT_ID_HEADER, tab)
+            .json(&json!({ "box_id": id }))
+    };
+
+    let r = open(&friend, &friend_tab, private.id);
+    friend.send(r).await.expect(S::NOT_FOUND);
+    // Somebody else's tab.
+    let r = open(&owner, &friend_tab, b.id);
+    owner.send(r).await.expect(S::BAD_REQUEST);
+
+    let r = open(&friend, &friend_tab, b.id);
+    let here: Vec<BoxPresence> = friend.send(r).await.expect(S::OK).json();
+    let fred = BoxPresence {
+        box_id: b.id,
+        users: vec![PublicUser {
+            id: friend_me.id,
+            display_name: "fred".into(),
+        }],
+    };
+    assert_eq!(here, vec![fred.clone()]);
+    let seen = next_event(&mut owner_ws).await;
+    assert_eq!(seen, ServerEvent::Presence(fred.clone()));
+    assert_eq!(next_event(&mut friend_ws).await, seen);
+
+    // Closing the tab takes them out.
+    drop(friend_ws);
+    assert_eq!(
+        next_event(&mut owner_ws).await,
+        ServerEvent::Presence(BoxPresence {
+            box_id: b.id,
+            users: vec![],
+        })
     );
 }

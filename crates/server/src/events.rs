@@ -42,6 +42,8 @@ pub struct Ticket {
 struct Inner {
     by_user: HashMap<Uuid, Vec<Subscriber>>,
     tickets: HashMap<String, Ticket>,
+    /// The box open in each socket's tab: client id → (user, box).
+    viewing: HashMap<Uuid, (Uuid, Uuid)>,
 }
 
 /// The open event sockets, by user.
@@ -101,14 +103,43 @@ impl Events {
         (client_id, rx)
     }
 
-    pub fn unsubscribe(&self, user_id: Uuid, client_id: Uuid) {
+    /// Returns the box that was open in its tab.
+    pub fn unsubscribe(&self, user_id: Uuid, client_id: Uuid) -> Option<Uuid> {
         let mut inner = self.lock();
+        let open = inner.viewing.remove(&client_id).map(|(_, b)| b);
         if let Some(subs) = inner.by_user.get_mut(&user_id) {
             subs.retain(|s| s.client_id != client_id);
             if subs.is_empty() {
                 inner.by_user.remove(&user_id);
             }
         }
+        open
+    }
+
+    /// Notes which box is open in a tab of `user_id`, and returns the one that was
+    /// before. `None`: no such socket of theirs.
+    pub fn set_viewing(
+        &self,
+        user_id: Uuid,
+        client_id: Uuid,
+        box_id: Option<Uuid>,
+    ) -> Option<Option<Uuid>> {
+        let mut inner = self.lock();
+        let subs = inner.by_user.get(&user_id)?;
+        if !subs.iter().any(|s| s.client_id == client_id) {
+            return None;
+        }
+        let old = match box_id {
+            Some(b) => inner.viewing.insert(client_id, (user_id, b)),
+            None => inner.viewing.remove(&client_id),
+        };
+        Some(old.map(|(_, b)| b))
+    }
+
+    /// Who has which box open: (box, user) pairs, each once.
+    pub fn viewing(&self) -> HashSet<(Uuid, Uuid)> {
+        let inner = self.lock();
+        inner.viewing.values().map(|&(u, b)| (b, u)).collect()
     }
 
     /// Closes every socket opened with this session (logout).
@@ -163,6 +194,22 @@ mod tests {
         assert!(rx1.try_recv().is_err());
         assert_eq!(&*rx2.try_recv().unwrap(), r#"{"type":"boxes"}"#);
         assert!(rx_bob.try_recv().is_err());
+    }
+
+    #[test]
+    fn viewing_ends_with_the_socket() {
+        let events = Events::default();
+        let (user, a, b) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (tab, _rx) = events.subscribe(user, vec![1]);
+        assert_eq!(events.set_viewing(user, tab, Some(a)), Some(None));
+        assert_eq!(events.set_viewing(user, tab, Some(b)), Some(Some(a)));
+        // Somebody else's socket, or none.
+        assert!(events.set_viewing(Uuid::new_v4(), tab, Some(a)).is_none());
+        assert!(events.set_viewing(user, Uuid::new_v4(), Some(a)).is_none());
+        assert_eq!(events.viewing(), HashSet::from([(b, user)]));
+        events.end_session(&[1]);
+        assert_eq!(events.unsubscribe(user, tab), Some(b));
+        assert!(events.viewing().is_empty());
     }
 
     #[test]

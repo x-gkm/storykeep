@@ -10,6 +10,7 @@ pub mod connections;
 pub mod events;
 pub mod images;
 pub mod items;
+pub mod presence;
 pub mod static_files;
 pub mod users;
 
@@ -95,6 +96,8 @@ fn api_routes(state: AppState) -> BoxedFilter<(Response,)> {
         .or(boxes::routes(state.clone()))
         .unify()
         .or(items::routes(state.clone()))
+        .unify()
+        .or(presence::routes(state.clone()))
         .unify()
         .or(images::routes(state.clone()))
         .unify()

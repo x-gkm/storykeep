@@ -143,7 +143,7 @@ async fn get(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
            WHERE im.id = $1
              AND (im.owner_id = $2 OR EXISTS (
                    SELECT 1 FROM box_items i JOIN memory_boxes b ON b.id = i.box_id
-                   WHERE i.image_id = im.id
+                   WHERE i.image_id = im.id AND i.deleted_at IS NULL AND b.deleted_at IS NULL
                      AND (b.owner_id = $2 OR EXISTS (
                            SELECT 1 FROM box_shares s WHERE s.box_id = b.id AND s.user_id = $2))))"#,
         id,

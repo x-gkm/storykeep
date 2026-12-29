@@ -3,8 +3,8 @@
 use chrono::{DateTime, Utc};
 use sqlx::{PgExecutor, types::Json};
 use storykeep_shared::{
-    BoxItem, CreateItemRequest, ImageInfo, ItemContent, ItemTransform, PublicUser, ServerEvent,
-    UpdateItemRequest,
+    BoxItem, CommentRequest, CreateItemRequest, ImageInfo, ItemComment, ItemContent, ItemTransform,
+    PublicUser, ServerEvent, TrashedItem, UpdateItemRequest, limits,
 };
 use uuid::Uuid;
 use warp::{Filter, filters::BoxedFilter, http::StatusCode, reply::Response};
@@ -32,8 +32,12 @@ struct ItemRow {
     image_width: Option<i32>,
     image_height: Option<i32>,
     transform: Option<Json<ItemTransform>>,
+    /// `None`: no hearts.
+    hearts: Option<Json<Vec<PublicUser>>>,
+    comments: Option<Json<Vec<ItemComment>>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    deleted_at: Option<DateTime<Utc>>,
 }
 
 impl ItemRow {
@@ -81,34 +85,69 @@ impl ItemRow {
             },
             content,
             transform: self.transform.map(|t| t.0),
+            hearts: self.hearts.map(|h| h.0).unwrap_or_default(),
+            comments: self.comments.map(|c| c.0).unwrap_or_default(),
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
     }
 }
 
-/// All items of a box, oldest first. Caller must have checked visibility.
-pub async fn load_for_box(db: impl PgExecutor<'_>, box_id: Uuid) -> AppResult<Vec<BoxItem>> {
-    sqlx::query_as!(
+/// Which items of the given boxes to load.
+#[derive(Default)]
+struct Pick {
+    /// Only this one.
+    id: Option<Uuid>,
+    /// Only those lying on top of the lid.
+    on_lid: bool,
+    /// The deleted ones instead of the ones there.
+    deleted: bool,
+}
+
+/// Oldest first. Caller must have checked visibility.
+async fn load(db: impl PgExecutor<'_>, box_ids: &[Uuid], pick: Pick) -> AppResult<Vec<ItemRow>> {
+    Ok(sqlx::query_as!(
         ItemRow,
         r#"SELECT i.id, i.box_id, i.author_id, u.display_name AS author_display_name,
                   i.kind, i.title, i.body, i.caption, i.image_id,
                   im.content_type AS "image_content_type?", im.size_bytes AS "image_size_bytes?",
                   im.width AS "image_width?", im.height AS "image_height?",
                   i.transform AS "transform: Json<ItemTransform>",
-                  i.created_at, i.updated_at
+                  (SELECT jsonb_agg(jsonb_build_object('id', hu.id, 'display_name', hu.display_name)
+                                    ORDER BY h.created_at, hu.id)
+                   FROM item_hearts h JOIN users hu ON hu.id = h.user_id
+                   WHERE h.item_id = i.id) AS "hearts: Json<Vec<PublicUser>>",
+                  (SELECT jsonb_agg(jsonb_build_object(
+                              'id', c.id, 'body', c.body, 'created_at', c.created_at,
+                              'author', jsonb_build_object('id', cu.id, 'display_name', cu.display_name))
+                                    ORDER BY c.created_at, c.id)
+                   FROM item_comments c JOIN users cu ON cu.id = c.author_id
+                   WHERE c.item_id = i.id) AS "comments: Json<Vec<ItemComment>>",
+                  i.created_at, i.updated_at, i.deleted_at
            FROM box_items i
            JOIN users u ON u.id = i.author_id
            LEFT JOIN images im ON im.id = i.image_id
-           WHERE i.box_id = $1
+           WHERE i.box_id = ANY($1)
+             AND ($2::uuid IS NULL OR i.id = $2)
+             AND (NOT $3::bool OR i.transform->>'surface' = 'lid_top')
+             AND (i.deleted_at IS NOT NULL) = $4::bool
            ORDER BY i.created_at, i.id"#,
-        box_id
+        box_ids,
+        pick.id,
+        pick.on_lid,
+        pick.deleted,
     )
     .fetch_all(db)
-    .await?
-    .into_iter()
-    .map(ItemRow::into_api)
-    .collect()
+    .await?)
+}
+
+/// All items of a box, oldest first. Caller must have checked visibility.
+pub async fn load_for_box(db: impl PgExecutor<'_>, box_id: Uuid) -> AppResult<Vec<BoxItem>> {
+    load(db, &[box_id], Pick::default())
+        .await?
+        .into_iter()
+        .map(ItemRow::into_api)
+        .collect()
 }
 
 /// Items lying on top of the lids of `box_ids` (oldest first), by box. Caller must have
@@ -117,25 +156,12 @@ pub async fn load_on_lids(
     db: impl PgExecutor<'_>,
     box_ids: &[Uuid],
 ) -> AppResult<std::collections::HashMap<Uuid, Vec<BoxItem>>> {
-    let rows = sqlx::query_as!(
-        ItemRow,
-        r#"SELECT i.id, i.box_id, i.author_id, u.display_name AS author_display_name,
-                  i.kind, i.title, i.body, i.caption, i.image_id,
-                  im.content_type AS "image_content_type?", im.size_bytes AS "image_size_bytes?",
-                  im.width AS "image_width?", im.height AS "image_height?",
-                  i.transform AS "transform: Json<ItemTransform>",
-                  i.created_at, i.updated_at
-           FROM box_items i
-           JOIN users u ON u.id = i.author_id
-           LEFT JOIN images im ON im.id = i.image_id
-           WHERE i.box_id = ANY($1) AND i.transform->>'surface' = 'lid_top'
-           ORDER BY i.created_at, i.id"#,
-        box_ids
-    )
-    .fetch_all(db)
-    .await?;
+    let pick = Pick {
+        on_lid: true,
+        ..Pick::default()
+    };
     let mut by_box = std::collections::HashMap::<Uuid, Vec<BoxItem>>::new();
-    for row in rows {
+    for row in load(db, box_ids, pick).await? {
         let item = row.into_api()?;
         by_box.entry(item.box_id).or_default().push(item);
     }
@@ -143,25 +169,15 @@ pub async fn load_on_lids(
 }
 
 async fn load_one(db: impl PgExecutor<'_>, box_id: Uuid, item_id: Uuid) -> AppResult<BoxItem> {
-    sqlx::query_as!(
-        ItemRow,
-        r#"SELECT i.id, i.box_id, i.author_id, u.display_name AS author_display_name,
-                  i.kind, i.title, i.body, i.caption, i.image_id,
-                  im.content_type AS "image_content_type?", im.size_bytes AS "image_size_bytes?",
-                  im.width AS "image_width?", im.height AS "image_height?",
-                  i.transform AS "transform: Json<ItemTransform>",
-                  i.created_at, i.updated_at
-           FROM box_items i
-           JOIN users u ON u.id = i.author_id
-           LEFT JOIN images im ON im.id = i.image_id
-           WHERE i.box_id = $1 AND i.id = $2"#,
-        box_id,
-        item_id
-    )
-    .fetch_optional(db)
-    .await?
-    .ok_or(AppError::NotFound)?
-    .into_api()
+    let pick = Pick {
+        id: Some(item_id),
+        ..Pick::default()
+    };
+    load(db, &[box_id], pick)
+        .await?
+        .pop()
+        .ok_or(AppError::NotFound)?
+        .into_api()
 }
 
 pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
@@ -192,11 +208,64 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and(warp::put())
         .and(csrf())
         .and(with_state(state.clone()))
-        .and(auth(state))
+        .and(auth(state.clone()))
         .and(json_body())
         .and_then(|bid, iid, s, sess, body| run(place(s, sess, bid, iid, body)));
 
+    let trash = warp::path!("boxes" / Uuid / "trash")
+        .and(warp::get())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|bid, s, sess| run(trash(s, sess, bid)));
+
+    let restore = warp::path!("boxes" / Uuid / "items" / Uuid / "restore")
+        .and(warp::post())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|bid, iid, s, sess| run(restore(s, sess, bid, iid)));
+
+    let heart = warp::path!("boxes" / Uuid / "items" / Uuid / "heart")
+        .and(
+            warp::put()
+                .map(|| true)
+                .or(warp::delete().map(|| false))
+                .unify(),
+        )
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|bid, iid, on, s, sess| run(heart(s, sess, bid, iid, on)));
+
+    let comment = warp::path!("boxes" / Uuid / "items" / Uuid / "comments")
+        .and(warp::post())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and(json_body())
+        .and_then(|bid, iid, s, sess, body| run(comment(s, sess, bid, iid, body)));
+
+    let uncomment = warp::path!("boxes" / Uuid / "items" / Uuid / "comments" / Uuid)
+        .and(warp::delete())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state))
+        .and_then(|bid, iid, cid, s, sess| run(uncomment(s, sess, bid, iid, cid)));
+
+    let extras = trash
+        .or(restore)
+        .unify()
+        .or(heart)
+        .unify()
+        .or(comment)
+        .unify()
+        .or(uncomment)
+        .unify()
+        .boxed();
+
     create
+        .or(extras)
+        .unify()
         .or(update)
         .unify()
         .or(place)
@@ -394,6 +463,7 @@ async fn publish(
     Ok(())
 }
 
+/// Takes the item out of the box; it can be put back for a while (see [`restore`]).
 async fn delete(
     state: AppState,
     sess: Session,
@@ -401,9 +471,12 @@ async fn delete(
     item_id: Uuid,
 ) -> AppResult<Response> {
     load_editable(&state, sess.user_id, box_id, item_id).await?;
-    sqlx::query!("DELETE FROM box_items WHERE id = $1", item_id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query!(
+        "UPDATE box_items SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL",
+        item_id
+    )
+    .execute(&state.db)
+    .await?;
     publish(
         &state,
         &sess,
@@ -426,7 +499,7 @@ async fn place(
     boxes::require_add(&state.db, box_id, sess.user_id).await?;
     validate::transform(&transform)?;
     let updated = sqlx::query!(
-        "UPDATE box_items SET transform = $3 WHERE id = $2 AND box_id = $1",
+        "UPDATE box_items SET transform = $3 WHERE id = $2 AND box_id = $1 AND deleted_at IS NULL",
         box_id,
         item_id,
         Json(&transform) as _,
@@ -438,4 +511,149 @@ async fn place(
         return Err(AppError::NotFound);
     }
     self::updated(&state, &sess, box_id, item_id).await
+}
+
+/// The deleted items the caller may put back (those they may delete), last deleted first.
+async fn trash(state: AppState, sess: Session, box_id: Uuid) -> AppResult<Response> {
+    let role = boxes::role(&state.db, box_id, sess.user_id).await?;
+    let pick = Pick {
+        deleted: true,
+        ..Pick::default()
+    };
+    let mut items = Vec::new();
+    for row in load(&state.db, &[box_id], pick).await? {
+        let Some(deleted_at) = row.deleted_at else {
+            continue;
+        };
+        if role.can_edit_item(row.author_id == sess.user_id) {
+            items.push(TrashedItem {
+                item: row.into_api()?,
+                deleted_at,
+            });
+        }
+    }
+    items.sort_by_key(|t| std::cmp::Reverse(t.deleted_at));
+    Ok(json(&items))
+}
+
+/// Puts a deleted item back where it was.
+async fn restore(
+    state: AppState,
+    sess: Session,
+    box_id: Uuid,
+    item_id: Uuid,
+) -> AppResult<Response> {
+    let role = boxes::role(&state.db, box_id, sess.user_id).await?;
+    let author = sqlx::query_scalar!(
+        r#"SELECT author_id FROM box_items
+           WHERE id = $1 AND box_id = $2 AND deleted_at IS NOT NULL"#,
+        item_id,
+        box_id
+    )
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    if !role.can_edit_item(author == sess.user_id) {
+        return Err(AppError::forbidden(
+            "you may not change this item in this box",
+        ));
+    }
+    let restored = sqlx::query!(
+        "UPDATE box_items SET deleted_at = NULL WHERE id = $1 AND deleted_at IS NOT NULL",
+        item_id
+    )
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    let item = load_one(&state.db, box_id, item_id).await?;
+    if restored > 0 {
+        publish(
+            &state,
+            &sess,
+            box_id,
+            ServerEvent::ItemCreated { item: item.clone() },
+        )
+        .await?;
+    }
+    Ok(json(&item))
+}
+
+/// Gives the item a heart, or takes it back. Anybody in the box may.
+async fn heart(
+    state: AppState,
+    sess: Session,
+    box_id: Uuid,
+    item_id: Uuid,
+    on: bool,
+) -> AppResult<Response> {
+    let me = sess.user_id;
+    boxes::role(&state.db, box_id, me).await?;
+    load_one(&state.db, box_id, item_id).await?;
+    if on {
+        sqlx::query!(
+            "INSERT INTO item_hearts (item_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            item_id,
+            me
+        )
+        .execute(&state.db)
+        .await?;
+    } else {
+        sqlx::query!(
+            "DELETE FROM item_hearts WHERE item_id = $1 AND user_id = $2",
+            item_id,
+            me
+        )
+        .execute(&state.db)
+        .await?;
+    }
+    updated(&state, &sess, box_id, item_id).await
+}
+
+async fn comment(
+    state: AppState,
+    sess: Session,
+    box_id: Uuid,
+    item_id: Uuid,
+    req: CommentRequest,
+) -> AppResult<Response> {
+    boxes::require_add(&state.db, box_id, sess.user_id).await?;
+    let item = load_one(&state.db, box_id, item_id).await?;
+    let body = validate::comment(&req.body)?;
+    if item.comments.len() >= limits::COMMENTS_PER_ITEM {
+        return Err(AppError::bad_request("this item has too many comments"));
+    }
+    sqlx::query!(
+        "INSERT INTO item_comments (id, item_id, author_id, body) VALUES ($1, $2, $3, $4)",
+        Uuid::new_v4(),
+        item_id,
+        sess.user_id,
+        body
+    )
+    .execute(&state.db)
+    .await?;
+    updated(&state, &sess, box_id, item_id).await
+}
+
+/// Removes a comment: one's own, or anybody's for the box owner and its editors.
+async fn uncomment(
+    state: AppState,
+    sess: Session,
+    box_id: Uuid,
+    item_id: Uuid,
+    comment_id: Uuid,
+) -> AppResult<Response> {
+    let role = boxes::role(&state.db, box_id, sess.user_id).await?;
+    let item = load_one(&state.db, box_id, item_id).await?;
+    let comment = item
+        .comments
+        .iter()
+        .find(|c| c.id == comment_id)
+        .ok_or(AppError::NotFound)?;
+    if comment.author.id != sess.user_id && !role.can_edit() {
+        return Err(AppError::forbidden("this comment is somebody else's"));
+    }
+    sqlx::query!("DELETE FROM item_comments WHERE id = $1", comment_id)
+        .execute(&state.db)
+        .await?;
+    updated(&state, &sess, box_id, item_id).await
 }

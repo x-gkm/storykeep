@@ -34,6 +34,11 @@ pub mod limits {
     pub const NOTE_TITLE_MAX: usize = 120;
     pub const NOTE_BODY_MAX: usize = 20_000;
     pub const CAPTION_MAX: usize = 500;
+    pub const COMMENT_MAX: usize = 500;
+    /// Comments one item can have.
+    pub const COMMENTS_PER_ITEM: usize = 200;
+    /// How long a deleted box or item can still be put back.
+    pub const TRASH_DAYS: u32 = 30;
 }
 
 // ---------------------------------------------------------------------------
@@ -580,8 +585,45 @@ pub struct BoxItem {
     pub content: ItemContent,
     /// `None` until someone places it; clients lay such items out automatically.
     pub transform: Option<ItemTransform>,
+    /// Who gave it a heart, first one first.
+    #[serde(default)]
+    pub hearts: Vec<PublicUser>,
+    /// Oldest first.
+    #[serde(default)]
+    pub comments: Vec<ItemComment>,
     pub created_at: DateTime<Utc>,
+    /// When its text last changed (not when it was moved, hearted or commented on).
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemComment {
+    pub id: Uuid,
+    pub author: PublicUser,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// `POST …/items/{id}/comments`: anyone in the box but a viewer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommentRequest {
+    pub body: String,
+}
+
+/// A deleted item that can still be put back (`GET /api/boxes/{id}/trash`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrashedItem {
+    pub item: BoxItem,
+    pub deleted_at: DateTime<Utc>,
+}
+
+/// A deleted box of mine that can still be put back (`GET /api/trash`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrashedBox {
+    pub id: Uuid,
+    pub name: String,
+    pub item_count: i64,
+    pub deleted_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -635,6 +677,20 @@ pub struct EventTicket {
     pub ticket: String,
 }
 
+/// `PUT /api/presence`: the box open in this tab, if any (the tab is the event socket
+/// named by [`CLIENT_ID_HEADER`]; closing it takes the user out of the box).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresenceRequest {
+    pub box_id: Option<Uuid>,
+}
+
+/// Who has a box open right now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxPresence {
+    pub box_id: Uuid,
+    pub users: Vec<PublicUser>,
+}
+
 /// Something changed for the user: pushed as JSON text frames over the event socket.
 ///
 /// Events carry what is the same for every viewer; whatever is per user (a box's role
@@ -662,7 +718,7 @@ pub enum ServerEvent {
     ItemCreated {
         item: BoxItem,
     },
-    /// Edited or moved.
+    /// Edited, moved, hearted or commented on.
     ItemUpdated {
         item: BoxItem,
     },
@@ -670,6 +726,8 @@ pub enum ServerEvent {
         box_id: Uuid,
         item_id: Uuid,
     },
+    /// Somebody opened or shut a box: everybody who has it open now.
+    Presence(BoxPresence),
 }
 
 // ---------------------------------------------------------------------------
