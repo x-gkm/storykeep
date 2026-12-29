@@ -36,7 +36,17 @@
 - [x] Eski paylaşımlar aynı kaldı (Can add)
 - [x] İki kişi aynı notu düzenlerse yazılar birbirini silmiyor, ikinci kişi uyarılıyor
 - [x] İki kişi kutunun farklı özelliklerini değiştirirse ikisi de kalıyor
+- [x] Kutuda o an kimin olduğu görünüyor (kartta ve kutunun etiketinde)
+- [x] Not ve fotoğraflara kalp ve yorum
+- [x] Silineni geri alma: hemen "Geri al", sonra 30 gün "Son silinenler"
+- [x] Türkçe arayüz (tarayıcı Türkçeyse kendiliğinden, menüden değişir)
 - [ ] İki gerçek kişiyle elle deneme
+
+## 3c. Görüntü
+
+- [x] Ahşap ve teneke dokusu, içte keçe, örtüde kumaş dokusu, kâğıtta lif
+- [x] Kutuların altında yumuşak gölge, yandan gelen lamba ışığı
+- [ ] Telefonda akıcılık denemesi
 
 ## 4. Yayına alma (deploy)
 

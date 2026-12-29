@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::api::Api;
 use crate::lang::tf;
+use crate::textures::{CONTACT_SHADOW_SCALE, contact_shadow};
 use crate::camera::{
     CameraControl, CameraInput, FocusCamera, OrbitCamera, PAN_LIMIT, wheel_lines,
 };
@@ -558,6 +559,8 @@ fn sync_boxes(
     mut roots: Query<&mut Transform, With<BoxRoot>>,
     mut bodies: Query<&mut BoxBody>,
     state: Res<State<AppState>>,
+    mut images: ResMut<Assets<Image>>,
+    mut contact: Local<Option<Handle<StandardMaterial>>>,
 ) {
     if !room.is_changed() || *state.get() != AppState::Room {
         return;
@@ -630,6 +633,28 @@ fn sync_boxes(
             material.clone(),
             true,
         );
+        // The soft dark where it stands on the cloth.
+        let foot = b.style.dims();
+        let foot = Vec2::new(foot.width, foot.depth) * CONTACT_SHADOW_SCALE;
+        commands.spawn((
+            Mesh3d(meshes.add(Plane3d::new(Vec3::Y, foot * 0.5))),
+            MeshMaterial3d(
+                contact
+                    .get_or_insert_with(|| {
+                        materials.add(StandardMaterial {
+                            base_color_texture: Some(images.add(contact_shadow())),
+                            unlit: true,
+                            alpha_mode: AlphaMode::Blend,
+                            ..default()
+                        })
+                    })
+                    .clone(),
+            ),
+            Transform::from_xyz(0.0, 0.004, 0.0),
+            ChildOf(body),
+            Pickable::IGNORE,
+            bevy::light::NotShadowCaster,
+        ));
         let glow = commands
             .spawn((glow_light(), Transform::default(), ChildOf(body)))
             .id();

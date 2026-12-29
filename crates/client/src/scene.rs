@@ -3,7 +3,6 @@
 //! old photos and papers inside.
 
 use bevy::asset::RenderAssetUsages;
-use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -13,6 +12,7 @@ use crate::boxes::{deselect_on_table_click, material_from_appearance};
 use crate::camera::{FocusCamera, OrbitCamera};
 use crate::model::{BoxModel, BoxModels, interior, spawn_model};
 use crate::state::AppState;
+use crate::textures::{cloth_normals, tile_image};
 use crate::web;
 
 /// The dark of the room (the clear colour; the fog ends up the same, see [`fog_color`]).
@@ -72,39 +72,19 @@ struct DemoTin {
 /// (`index.html`).
 const TABLECLOTH: &str = "assets/textures/tablecloth.svg";
 /// Pixels the tile is drawn at.
-const CLOTH_PIXELS: u32 = 512;
+const CLOTH_PIXELS: u32 = 1024;
 /// World units one tile covers.
 const CLOTH_TILE: f32 = 1.6;
 /// The tablecloth's colour until its texture has loaded, and the tint over it after
-/// (darkened: the roses should be felt more than seen).
+/// (a little warmer than drawn).
 const CLOTH_LOADING: Color = Color::srgb(0.1, 0.04, 0.04);
-const CLOTH_TINT: Color = Color::srgb(0.62, 0.56, 0.56);
+const CLOTH_TINT: Color = Color::srgb(1.0, 0.92, 0.9);
 
 /// The tablecloth's material, waiting for its texture.
 #[derive(Resource)]
 struct ClothLoading {
     material: Handle<StandardMaterial>,
     pixels: async_channel::Receiver<Result<Vec<u8>, String>>,
-}
-
-fn cloth_image(rgba: Vec<u8>) -> Image {
-    let mut image = Image::new(
-        Extent3d {
-            width: CLOTH_PIXELS,
-            height: CLOTH_PIXELS,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        rgba,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        ..ImageSamplerDescriptor::linear()
-    });
-    image
 }
 
 /// Puts the tablecloth texture on once the browser has drawn it.
@@ -124,7 +104,9 @@ fn apply_cloth(
     match result {
         Ok(rgba) => {
             if let Some(mut m) = materials.get_mut(&loading.material) {
-                m.base_color_texture = Some(images.add(cloth_image(rgba)));
+                let size = CLOTH_PIXELS as usize;
+                m.normal_map_texture = Some(images.add(cloth_normals(size, &rgba)));
+                m.base_color_texture = Some(images.add(tile_image(size, rgba, true)));
                 m.base_color = CLOTH_TINT;
             }
         }
@@ -151,6 +133,12 @@ fn spawn_table(
             uv[1] *= SIZE / CLOTH_TILE;
         }
     }
+    // For the weave's normal map: U runs along +X and V along +Z.
+    let corners = mesh.count_vertices();
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_TANGENT,
+        vec![[1.0, 0.0, 0.0, -1.0]; corners],
+    );
     let material = materials.add(StandardMaterial {
         base_color: CLOTH_LOADING,
         perceptual_roughness: 0.95,
@@ -217,8 +205,10 @@ fn fade_far_table(mut camera: Single<(&OrbitCamera, &mut DistanceFog)>) {
 fn follow_lamp(camera: Single<&OrbitCamera>, mut lamp: Single<&mut Transform, With<Lamp>>) {
     let target = Vec3::new(camera.target.x, 0.0, camera.target.z);
     let height = 3.0 + camera.distance * 0.8;
-    // Over the viewer's shoulder, wherever they look from.
-    let offset = Quat::from_rotation_y(camera.yaw) * Vec3::new(0.4, height, height * 0.85);
+    // Over the viewer's left shoulder, wherever they look from: shadows fall to the
+    // right, where they are seen.
+    let offset =
+        Quat::from_rotation_y(camera.yaw) * Vec3::new(-height * 0.6, height, height * 0.55);
     let pose = Transform::from_translation(target + offset).looking_at(target, Vec3::Y);
     if **lamp != pose {
         **lamp = pose;

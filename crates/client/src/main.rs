@@ -45,6 +45,8 @@ mod state;
 #[cfg(target_arch = "wasm32")]
 mod surfaces;
 #[cfg(target_arch = "wasm32")]
+mod textures;
+#[cfg(target_arch = "wasm32")]
 mod ui;
 #[cfg(target_arch = "wasm32")]
 mod web;

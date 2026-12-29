@@ -41,7 +41,7 @@ a minute. Counted in the server's memory (`crates/server/src/limit.rs`).
 | POST | /api/boxes | CreateBoxRequest | 201 MemoryBox | |
 | GET | /api/boxes/{id} | – | BoxDetail | owner or shared |
 | PATCH | /api/boxes/{id} | UpdateBoxRequest | MemoryBox | owner or editor; send only the fields that changed, so people changing different things keep both |
-| DELETE | /api/boxes/{id} | – | 204 | owner only; deletes items (images remain until GC) |
+| DELETE | /api/boxes/{id} | – | 204 | owner only; off everybody's table, but kept for `limits::TRASH_DAYS` so the owner can put it back |
 | PUT | /api/boxes/{id}/shares/{user_id} | ShareRequest | 204 | owner only; target must be an accepted connection. Shares the box, or changes the role of someone who has it (see Roles) |
 | DELETE | /api/boxes/{id}/shares/{user_id} | – | 204 | owner, or the user it is shared with when `user_id` is themselves (taking it off their own table); also forgets where that user had put the box |
 | PUT | /api/boxes/{id}/placement | BoxPlacement | 204 | owner or shared: where the box stands on the *caller's* table (each user arranges their own; returned as `MemoryBox::placement`) |
@@ -50,11 +50,25 @@ a minute. Counted in the server's memory (`crates/server/src/limit.rs`).
 | PATCH | /api/boxes/{id}/items/{item_id} | UpdateItemRequest | BoxItem | the author (unless a viewer now), box owner or editor. With `base_updated_at` (the version that was edited): 409 if somebody changed the item since. Moving an item doesn't count as a change |
 | PUT | /api/boxes/{id}/items/{item_id}/transform | ItemTransform | BoxItem | owner, editor or contributor: moves the item; `surface` picks the floor, a wall, the underside or the top of the lid (absent = floor) |
 | DELETE | /api/boxes/{id}/items/{item_id} | – | 204 | the author (unless a viewer now), box owner or editor |
+| GET | /api/boxes/{id}/trash | – | Vec\<TrashedItem\> | the deleted items of the box the caller may put back (those they may delete), last deleted first |
+| POST | /api/boxes/{id}/items/{item_id}/restore | – | BoxItem | whoever may delete the item |
+| PUT, DELETE | /api/boxes/{id}/items/{item_id}/heart | – | BoxItem | any member: gives the item the caller's heart / takes it back |
+| POST | /api/boxes/{id}/items/{item_id}/comments | CommentRequest | BoxItem | owner, editor or contributor |
+| DELETE | /api/boxes/{id}/items/{item_id}/comments/{comment_id} | – | BoxItem | the comment's author, box owner or editor |
+| GET | /api/trash | – | Vec\<TrashedBox\> | the caller's own deleted boxes |
+| POST | /api/boxes/{id}/restore | – | MemoryBox | owner only: back with its contents and shares |
+| PUT | /api/presence | PresenceRequest | Vec\<BoxPresence\> | which box is open in this tab (needs `X-Storykeep-Client`); answers with who has which of the caller's boxes open |
 | POST | /api/images | multipart, field `file` | 201 ImageInfo | ≤ MAX_IMAGE_BYTES, ALLOWED_IMAGE_TYPES; type is sniffed from the bytes, not trusted from the client |
 | GET | /api/images/{id} | – | image bytes | uploader, or anyone who can see a box containing it. `Cache-Control: private, max-age=31536000, immutable` |
 | GET | /api/health | – | 200 "ok" | *public* |
 | POST | /api/events/ticket | – | EventTicket | a one-time ticket for the event socket, good for 30 s |
 | GET | /api/events/socket?ticket=… | – | WebSocket | live updates, see below. The ticket is the auth (no cookie needed); 401 if unknown, used or expired |
+
+## Deleted things
+
+Deleting a box or an item only marks it (`deleted_at`): every query must leave those out.
+They can be put back for 30 days (`limits::TRASH_DAYS`); then the hourly clean-up removes
+them for good, and their pictures with them.
 
 ## Roles
 
@@ -88,6 +102,7 @@ each time. A socket whose session has ended (logout, expiry) is closed.
 | `box_shares` | my other tabs when I share / unshare or change a role; the owner when someone takes a box shared with them off their table | `GET /api/boxes/{id}` if open |
 | `box_updated` | box members on rename / restyle | takes name, style, appearance |
 | `item_created`, `item_updated`, `item_deleted` | box members | applies the item (open box contents, or a shut box's `on_lid` / `item_count`) |
+| `presence` | box members when somebody opens or shuts the box (or their tab closes) | takes it unless it knows a higher `version` |
 
 Events carry only what's the same for every viewer. Anything per user (a box's role
 and placement) is fetched again. After a reconnect the client fetches everything again,

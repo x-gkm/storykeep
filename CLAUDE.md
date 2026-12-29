@@ -39,6 +39,12 @@ contributor, editor; table in `docs/api.md`). **Ask `BoxRole::can_add` / `can_ed
   `routes/events.rs`; client `live.rs`, applied where the data lives). **A handler that changes
   something others see must publish it** (`state.events.publish(users, &event, sess.client)`,
   `sess.client` so the change isn't echoed back to the tab that made it). See `docs/api.md`.
+- Deleting is soft (`deleted_at`, 30 days): new queries on `memory_boxes` / `box_items` must
+  skip deleted rows.
+- Every text in the client goes through `lang::t` / `lang::tf` and needs a line in
+  `lang::TURKISH` (`cargo test -p storykeep-client` finds missing ones).
+- Surfaces (wood, tin, felt, cloth weave) are generated in `crates/client/src/textures.rs`; a box that
+  is neither metallic nor lacquered is wood (`Surfaces::of`).
 - `migrations/` – sqlx migrations, applied by the server at startup.
 - `flake/` – Nix dev env (flake-parts + import-tree). `flake.nix` is generated: edit `flake/*.nix`
   and run `nix run .#write-flake` if inputs change.

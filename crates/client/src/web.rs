@@ -250,6 +250,29 @@ pub fn render_note(title: &str, body: &str) -> Result<Vec<u8>, String> {
     ctx.scale(NOTE_SCALE, NOTE_SCALE).map_err(err)?;
     ctx.set_fill_style_str("#fbf6ea");
     ctx.fill_rect(0.0, 0.0, wf, hf);
+    // Paper: fibres and specks, a little darker towards the edges.
+    for i in 0..700u32 {
+        let at = |k: u32| hash01(i * 5 + k);
+        let (x, y) = (at(0) * wf, at(1) * hf);
+        let (turn, long) = (at(2) * std::f64::consts::TAU, 1.0 + at(3) * 7.0);
+        ctx.set_stroke_style_str(if at(4) < 0.5 {
+            "rgba(150,120,80,0.10)"
+        } else {
+            "rgba(255,255,255,0.35)"
+        });
+        ctx.set_line_width(0.8);
+        ctx.begin_path();
+        ctx.move_to(x, y);
+        ctx.line_to(x + long * turn.cos(), y + long * turn.sin());
+        ctx.stroke();
+    }
+    let edge = ctx
+        .create_radial_gradient(wf / 2.0, hf / 2.0, hf * 0.45, wf / 2.0, hf / 2.0, wf * 0.66)
+        .map_err(err)?;
+    edge.add_color_stop(0.0, "rgba(150,110,60,0)").map_err(err)?;
+    edge.add_color_stop(1.0, "rgba(150,110,60,0.22)").map_err(err)?;
+    ctx.set_fill_style_canvas_gradient(&edge);
+    ctx.fill_rect(0.0, 0.0, wf, hf);
     // Ruling: a red header line and faint blue lines under each text line.
     ctx.set_line_width(2.0);
     ctx.set_stroke_style_str("#e2a3a0");
