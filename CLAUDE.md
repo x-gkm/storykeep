@@ -49,13 +49,15 @@ and images. Boxes can be shared with connections.
   `S3_SECRET_KEY`, `S3_BUCKET`. Server also reads `BIND_ADDR` (default `127.0.0.1:3030`),
   `STATIC_DIR` (default: the embedded client with `--features bundle`, else `dist`),
   `COOKIE_SECURE` (default: true unless `BIND_ADDR` is a loopback address), `TRUST_PROXY`
-  (default false; rate limits then count the last `X-Forwarded-For` address).
+  (default false; rate limits then count the last `X-Forwarded-For` address),
+  `DATABASE_MAX_CONNECTIONS` (default 16).
 - Server: `cargo run -p storykeep-server`
 - Client: `cd crates/client && trunk serve` → http://127.0.0.1:8000 (proxies `/api` to :3030).
 - sqlx: queries use the compile-time macros; after changing SQL run
   `cargo sqlx prepare --workspace` with the DB up and commit `.sqlx/`. Builds without a DB use
   `SQLX_OFFLINE=true` (needed for `cargo check --workspace` when Postgres is down).
-- Deploy: `compose.yaml`, see `docs/deploy.md`.
+- Deploy: `render.yaml` (Render + Supabase) or `compose.yaml` (own machine), see
+  `docs/deploy.md`.
 - Release: `build-release` → `target/release/storykeep-server`, one binary holding the
   API, migrations and the client (trunk release build of `dist/`, embedded by the server's
   `bundle` feature; `STATIC_DIR`, if set, still overrides it). Postgres and the S3 store stay

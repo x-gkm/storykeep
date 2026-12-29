@@ -1,9 +1,40 @@
 # Deploying Storykeep
 
+Two ways: free, on Render and Supabase, or everything on a machine of your own.
+
+## Free: Render + Supabase
+
+Render runs the server (`render.yaml`, from the `Dockerfile`); Supabase holds the database and
+the images. The free plans have limits: Render sleeps after 15 minutes without visitors and
+takes about a minute to wake up, and Supabase pauses a project not used for a week (resume it
+in its dashboard).
+
+On Supabase, create a project (region Frankfurt, like the server), then:
+
+1. **Turn the Data API off** (Integrations > Data API > Enable Data API). The app doesn't use
+   it, and left on it can offer the tables, password hashes included, to anyone who has the
+   project's public key.
+2. Connect > Session pooler: copy the connection string, put in the database password and add
+   `?sslmode=require` to the end. This is `DATABASE_URL`. (The direct connection is IPv6 only,
+   and the transaction pooler has no prepared statements: neither works here.)
+3. Storage > S3: the endpoint and region are `S3_ENDPOINT` and `S3_REGION`; a new access key
+   gives `S3_ACCESS_KEY` and `S3_SECRET_KEY`. The server creates the bucket, a private one, when
+   it first starts.
+
+On Render: New > Blueprint, pick the repository and branch, and fill in those five values. The
+first build compiles Bevy and can take an hour of the 500 free build minutes a month, so
+later versions are only built when you ask: Manual Deploy in the service's page.
+
+`sslmode=require` encrypts the connection but doesn't check who answers. To check that too, add
+Supabase's certificate (Database settings > SSL) as a secret file on Render and use
+`?sslmode=verify-full&sslrootcert=/etc/secrets/<file>`.
+
+## Your own machine
+
 `compose.yaml` runs everything on one machine: Caddy (HTTPS), the server with the client
 embedded, Postgres 18 and SeaweedFS for the images. Only ports 80 and 443 are public.
 
-## First time
+### First time
 
 Needs Docker with Compose, and for a public site a domain whose A/AAAA record points at the
 machine, with ports 80 and 443 open.
@@ -22,7 +53,7 @@ small server build elsewhere (same CPU architecture), push the image to a regist
 `STORYKEEP_IMAGE` in `.env` on the server, and run `docker compose pull app` and
 `docker compose up -d --no-build`.
 
-## Settings that matter in public
+### Settings that matter in public
 
 - `COOKIE_SECURE`: the session cookie is only sent over HTTPS. On by default unless the
   server listens on localhost only.
@@ -32,7 +63,7 @@ small server build elsewhere (same CPU architecture), push the image to a regist
 - `POSTGRES_PASSWORD` only takes effect when the database is first created.
 - Run one `app` only: live updates and rate limits are kept in its memory.
 
-## Updating and backing up
+### Updating and backing up
 
 Database migrations run when the server starts. Back up both the database and the images:
 
@@ -48,7 +79,7 @@ git pull && docker compose up -d --build
 
 `docker compose down` keeps the data; `docker compose down -v` deletes all of it.
 
-## Only Postgres, for development
+### Only Postgres, for development
 
 `docker compose up -d db`, then
 `psql postgresql://storykeep:<password>@127.0.0.1:5432/storykeep`.

@@ -32,12 +32,31 @@ async fn main() -> Result<()> {
     warp::serve(app(state, client))
         .incoming(listener)
         .graceful(async {
-            let _ = tokio::signal::ctrl_c().await;
+            stop_signal().await;
             tracing::info!("shutting down");
         })
         .run()
         .await;
     Ok(())
+}
+
+/// Ctrl-C, or being told to stop by whatever runs the server (SIGTERM).
+async fn stop_signal() {
+    use tokio::signal::{
+        ctrl_c,
+        unix::{SignalKind, signal},
+    };
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        Err(_) => {
+            let _ = ctrl_c().await;
+        }
+    }
 }
 
 /// Where to serve the client from: `STATIC_DIR` if set, else the embedded copy (`bundle`

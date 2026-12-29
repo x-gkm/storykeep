@@ -23,6 +23,4 @@ COPY --from=build /src/target/release/storykeep-server /usr/local/bin/
 USER storykeep
 ENV BIND_ADDR=0.0.0.0:3030
 EXPOSE 3030
-# What the server shuts down cleanly on.
-STOPSIGNAL SIGINT
 CMD ["storykeep-server"]

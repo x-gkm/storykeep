@@ -1,0 +1,33 @@
+# The free deployment: see docs/deploy.md.
+services:
+  - type: web
+    name: storykeep
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /api/health
+    # A build compiles Bevy: only when asked for.
+    autoDeployTrigger: "off"
+    envVars:
+      - key: BIND_ADDR
+        value: 0.0.0.0:10000
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: TRUST_PROXY
+        value: "true"
+      # Supabase's free session pooler has 15.
+      - key: DATABASE_MAX_CONNECTIONS
+        value: "8"
+      - key: S3_BUCKET
+        value: storykeep-images
+      # Asked for when the Blueprint is set up.
+      - key: DATABASE_URL
+        sync: false
+      - key: S3_ENDPOINT
+        sync: false
+      - key: S3_REGION
+        sync: false
+      - key: S3_ACCESS_KEY
+        sync: false
+      - key: S3_SECRET_KEY
+        sync: false

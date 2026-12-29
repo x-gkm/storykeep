@@ -4,6 +4,8 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result};
 
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 16;
+
 #[derive(Debug, Clone)]
 pub struct S3Config {
     pub endpoint: String,
@@ -16,6 +18,8 @@ pub struct S3Config {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub database_url: String,
+    /// `DATABASE_MAX_CONNECTIONS`: hosted databases allow only so many.
+    pub database_max_connections: u32,
     pub s3: S3Config,
     pub bind_addr: SocketAddr,
     /// `STATIC_DIR`, if set: serve the client from this directory. Unset: the client
@@ -68,6 +72,9 @@ impl Config {
             .context("BIND_ADDR must be a socket address like 127.0.0.1:3030")?;
         Ok(Self {
             database_url: required("DATABASE_URL")?,
+            database_max_connections: optional("DATABASE_MAX_CONNECTIONS")
+                .map_or(Ok(DEFAULT_MAX_CONNECTIONS), |v| v.trim().parse())
+                .context("DATABASE_MAX_CONNECTIONS must be a number")?,
             s3: S3Config::from_env()?,
             bind_addr,
             static_dir: optional("STATIC_DIR").map(Into::into),

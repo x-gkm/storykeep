@@ -33,8 +33,11 @@
 - [x] `Dockerfile`, `compose.yaml` (HTTPS proxy + sunucu + PostgreSQL + fotoğraf deposu), `.env.example`
 - [x] Kurulum, güncelleme ve yedekleme anlatımı: `docs/deploy.md`
 - [x] Docker imajı derlendi ve tüm sistem bu bilgisayarda denendi
-- [ ] Sunucu ve alan adı seçimi
-- [ ] Sunucuya kurulum ve canlı adresin kontrolü
+- [x] Sunucu seçimi: Render (uygulama) + Supabase (veritabanı ve fotoğraflar), ikisi de ücretsiz
+- [x] Veritabanına şifreli (TLS) bağlantı desteği ve `render.yaml`
+- [ ] Supabase projesi: Data API kapalı, bağlantı adresi ve S3 anahtarı alındı (adımlar `docs/deploy.md` içinde)
+- [ ] Render'da Blueprint ile kurulum
+- [ ] Canlı adresin kontrolü
 - [ ] Düzenli yedekleme
 
 ## 5. Depo

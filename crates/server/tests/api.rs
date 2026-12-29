@@ -5,7 +5,10 @@
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use storykeep_server::{
-    AppState, api, config::S3Config, routes::images::gc_orphans, state::connect_db,
+    AppState, api,
+    config::{DEFAULT_MAX_CONNECTIONS, S3Config},
+    routes::images::gc_orphans,
+    state::connect_db,
     storage::Storage,
 };
 use storykeep_shared::{
@@ -33,7 +36,7 @@ async fn setup_state() -> Option<AppState> {
                         or set SKIP_API_TESTS=1 to go without them)";
     let url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| panic!("DATABASE_URL is not set: {HINT}"));
-    let db = connect_db(&url)
+    let db = connect_db(&url, DEFAULT_MAX_CONNECTIONS)
         .await
         .unwrap_or_else(|e| panic!("Postgres unreachable ({e:#}): {HINT}"));
     let s3 = S3Config::from_env().unwrap_or_else(|e| panic!("S3 not configured ({e:#}): {HINT}"));

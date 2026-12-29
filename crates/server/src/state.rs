@@ -21,9 +21,9 @@ pub struct AppState {
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
-pub async fn connect_db(url: &str) -> Result<PgPool> {
+pub async fn connect_db(url: &str, max_connections: u32) -> Result<PgPool> {
     let pool = PgPoolOptions::new()
-        .max_connections(16)
+        .max_connections(max_connections)
         .acquire_timeout(Duration::from_secs(5))
         .connect(url)
         .await
@@ -35,7 +35,7 @@ pub async fn connect_db(url: &str) -> Result<PgPool> {
 impl AppState {
     /// Connects to Postgres (running migrations) and S3 (creating the bucket).
     pub async fn init(config: &Config) -> Result<Self> {
-        let db = connect_db(&config.database_url).await?;
+        let db = connect_db(&config.database_url, config.database_max_connections).await?;
         let storage = Storage::new(&config.s3).await?;
         storage.ensure_bucket().await?;
         Ok(Self {
