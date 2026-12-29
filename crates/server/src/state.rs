@@ -5,15 +5,18 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
-use crate::{config::Config, events::Events, storage::Storage};
+use crate::{config::Config, events::Events, limit::Limiter, storage::Storage};
 
 #[derive(Clone, Debug)]
 pub struct AppState {
     pub db: PgPool,
     pub storage: Storage,
     pub cookie_secure: bool,
+    /// Requests come through our own proxy: believe its `X-Forwarded-For`.
+    pub trust_proxy: bool,
     /// Open event sockets (live updates).
     pub events: Events,
+    pub limiter: Limiter,
 }
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -39,7 +42,9 @@ impl AppState {
             db,
             storage,
             cookie_secure: config.cookie_secure,
+            trust_proxy: config.trust_proxy,
             events: Events::default(),
+            limiter: Limiter::default(),
         })
     }
 }

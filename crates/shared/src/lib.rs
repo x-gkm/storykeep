@@ -64,6 +64,8 @@ pub enum ErrorCode {
     PayloadTooLarge,
     /// 415
     UnsupportedMediaType,
+    /// 429: `Retry-After` says for how many seconds.
+    TooManyRequests,
     /// 500
     Internal,
 }

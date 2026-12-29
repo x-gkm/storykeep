@@ -48,15 +48,18 @@ and images. Boxes can be shared with connections.
 - Env vars come from the dev shell: `DATABASE_URL`, `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY`,
   `S3_SECRET_KEY`, `S3_BUCKET`. Server also reads `BIND_ADDR` (default `127.0.0.1:3030`),
   `STATIC_DIR` (default: the embedded client with `--features bundle`, else `dist`),
-  `COOKIE_SECURE` (default false).
+  `COOKIE_SECURE` (default: true unless `BIND_ADDR` is a loopback address), `TRUST_PROXY`
+  (default false; rate limits then count the last `X-Forwarded-For` address).
 - Server: `cargo run -p storykeep-server`
 - Client: `cd crates/client && trunk serve` → http://127.0.0.1:8000 (proxies `/api` to :3030).
 - sqlx: queries use the compile-time macros; after changing SQL run
   `cargo sqlx prepare --workspace` with the DB up and commit `.sqlx/`. Builds without a DB use
   `SQLX_OFFLINE=true` (needed for `cargo check --workspace` when Postgres is down).
+- Deploy: `compose.yaml`, see `docs/deploy.md`.
 - Release: `build-release` → `target/release/storykeep-server`, one binary holding the
   API, migrations and the client (trunk release build of `dist/`, embedded by the server's
   `bundle` feature; `STATIC_DIR`, if set, still overrides it). Postgres and the S3 store stay
   external: run it with the env vars above (`BIND_ADDR`, `COOKIE_SECURE=true` behind HTTPS).
-- Checks: `cargo clippy --workspace --all-targets`, `cargo test --workspace`,
+- Checks: `cargo clippy --workspace --all-targets`, `cargo test --workspace`
+  (the API tests need the services up; `SKIP_API_TESTS=1` skips them),
   `cargo check -p storykeep-client --target wasm32-unknown-unknown`, `nix fmt`.

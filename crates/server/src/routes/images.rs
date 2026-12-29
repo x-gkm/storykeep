@@ -175,28 +175,50 @@ async fn get(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
 }
 
 /// Deletes images that no item references and that are older than `min_age`
-/// (uploads not attached to a box, or whose items/boxes were deleted).
+/// (uploads not attached to a box, or whose items/boxes were deleted). The object goes
+/// before its row: if the store fails the row is still there, to try again next time.
 pub async fn gc_orphans(state: &AppState, min_age: Duration) -> AppResult<u64> {
     let min_age_secs = min_age.as_secs_f64();
-    let keys = sqlx::query_scalar!(
-        r#"DELETE FROM images im
-           WHERE im.id IN (
-             SELECT o.id FROM images o
-             WHERE o.created_at < now() - make_interval(secs => $1)
-               AND NOT EXISTS (SELECT 1 FROM box_items i WHERE i.image_id = o.id)
-             ORDER BY o.created_at
-             LIMIT 500
-             FOR UPDATE SKIP LOCKED)
-           RETURNING im.s3_key"#,
+    let ids = sqlx::query_scalar!(
+        r#"SELECT o.id FROM images o
+           WHERE o.created_at < now() - make_interval(secs => $1)
+             AND NOT EXISTS (SELECT 1 FROM box_items i WHERE i.image_id = o.id)
+           ORDER BY random()
+           LIMIT 500"#,
         min_age_secs
     )
     .fetch_all(&state.db)
     .await?;
-    let n = keys.len() as u64;
-    for key in keys {
+    let mut n = 0;
+    for id in ids {
+        // Locked until the row is gone, so nothing starts using the image meanwhile.
+        let mut tx = state.db.begin().await?;
+        let key = sqlx::query_scalar!(
+            r#"SELECT o.s3_key FROM images o WHERE o.id = $1 FOR UPDATE SKIP LOCKED"#,
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(key) = key else { continue };
+        // Again, now that it is locked: it may have been put in a box since.
+        let used = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM box_items WHERE image_id = $1) AS "e!""#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if used {
+            continue;
+        }
         if let Err(e) = state.storage.delete(&key).await {
             tracing::warn!(error = ?e, key, "failed to delete orphaned image object");
+            continue;
         }
+        sqlx::query!("DELETE FROM images WHERE id = $1", id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        n += 1;
     }
     Ok(n)
 }

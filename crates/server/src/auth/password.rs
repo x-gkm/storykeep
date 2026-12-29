@@ -7,8 +7,14 @@ use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
+use tokio::sync::Semaphore;
+
+/// Hashes worked out at the same time: each takes a core and 19 MiB for a while, and the
+/// rest of the server needs some too.
+static HASHING: Semaphore = Semaphore::const_new(4);
 
 pub async fn hash(password: String) -> Result<String> {
+    let _turn = HASHING.acquire().await?;
     tokio::task::spawn_blocking(move || hash_blocking(&password))
         .await
         .context("password hashing task failed")?
@@ -24,6 +30,7 @@ fn hash_blocking(password: &str) -> Result<String> {
 /// Verifies `password` against a PHC hash. With `None` it verifies against a dummy
 /// hash so unknown usernames take as long as wrong passwords.
 pub async fn verify(password: String, phc: Option<String>) -> Result<bool> {
+    let _turn = HASHING.acquire().await?;
     tokio::task::spawn_blocking(move || {
         let phc = match phc {
             Some(p) => p,

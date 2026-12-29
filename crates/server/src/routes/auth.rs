@@ -1,6 +1,6 @@
 //! `/api/auth/{register,login,logout}`.
 
-use storykeep_shared::{LoginRequest, RegisterRequest, SESSION_COOKIE};
+use storykeep_shared::{LoginRequest, RegisterRequest, SESSION_COOKIE, limits};
 use uuid::Uuid;
 use warp::{Filter, filters::BoxedFilter, http::StatusCode, reply::Response};
 
@@ -11,6 +11,7 @@ use crate::{
         session::{self, clear_cookie, hash_token, session_cookie},
     },
     error::{AppError, AppResult, is_unique_violation},
+    limit,
     routes::users::{FIND_NAME_CONSTRAINT, USERNAME_CONSTRAINT, load_me},
     state::AppState,
     validate,
@@ -21,15 +22,17 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and(warp::post())
         .and(csrf())
         .and(with_state(state.clone()))
+        .and(limit::address(state.clone()))
         .and(json_body())
-        .and_then(|s, body| run(register(s, body)));
+        .and_then(|s, from, body| run(register(s, from, body)));
 
     let login = warp::path!("auth" / "login")
         .and(warp::post())
         .and(csrf())
         .and(with_state(state.clone()))
+        .and(limit::address(state.clone()))
         .and(json_body())
-        .and_then(|s, body| run(login(s, body)));
+        .and_then(|s, from, body| run(login(s, from, body)));
 
     let logout = warp::path!("auth" / "logout")
         .and(warp::post())
@@ -41,12 +44,13 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
     register.or(login).unify().or(logout).unify().boxed()
 }
 
-async fn register(state: AppState, req: RegisterRequest) -> AppResult<Response> {
+async fn register(state: AppState, from: String, req: RegisterRequest) -> AppResult<Response> {
     let username = validate::username(&req.username)?;
     validate::password(&req.password)?;
     let display_name = validate::display_name(&req.display_name)?;
     let find_name = validate::find_name(&req.find_name)?;
 
+    state.limiter.check(limit::REGISTER, &from)?;
     let hash = password::hash(req.password).await?;
     let id = Uuid::new_v4();
     sqlx::query!(
@@ -78,8 +82,13 @@ async fn register(state: AppState, req: RegisterRequest) -> AppResult<Response> 
     ))
 }
 
-async fn login(state: AppState, req: LoginRequest) -> AppResult<Response> {
+async fn login(state: AppState, from: String, req: LoginRequest) -> AppResult<Response> {
     let username = req.username.trim();
+    state.limiter.check(limit::LOGIN_ADDRESS, &from)?;
+    // No account has a longer name; don't remember more of it than that.
+    let known: String = username.chars().take(limits::USERNAME_MAX + 1).collect();
+    let account = format!("{from} {}", known.to_lowercase());
+    state.limiter.check(limit::LOGIN_ACCOUNT, &account)?;
     let row = sqlx::query!(
         "SELECT id, password_hash FROM users WHERE username = $1::text::citext",
         username
@@ -95,6 +104,7 @@ async fn login(state: AppState, req: LoginRequest) -> AppResult<Response> {
         (true, Some(id)) => id,
         _ => return Err(AppError::InvalidCredentials),
     };
+    state.limiter.reset(limit::LOGIN_ACCOUNT, &account);
     let token = session::create(&state.db, id).await?;
     let me = load_me(&state.db, id).await?;
     Ok(with_cookie(

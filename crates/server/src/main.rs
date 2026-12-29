@@ -19,6 +19,12 @@ async fn main() -> Result<()> {
     let state = AppState::init(&config).await?;
     spawn_background_tasks(state.clone());
 
+    if config.cookie_secure {
+        tracing::info!("session cookies need HTTPS (COOKIE_SECURE=false to allow plain HTTP)");
+    } else if !config.bind_addr.ip().is_loopback() {
+        tracing::warn!("COOKIE_SECURE is off: session cookies can be read on the way");
+    }
+
     let client = client(config.static_dir.clone());
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;

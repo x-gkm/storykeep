@@ -1,7 +1,7 @@
 //! `/api/connections`: requests between users found by `find_name`.
 
 use chrono::{DateTime, Utc};
-use sqlx::PgExecutor;
+use sqlx::{PgConnection, PgExecutor};
 use storykeep_shared::{ConnectRequest, Connection, ConnectionStatus, PublicUser, ServerEvent};
 use uuid::Uuid;
 use warp::{Filter, filters::BoxedFilter, http::StatusCode, reply::Response};
@@ -10,6 +10,7 @@ use super::{json, json_body, json_status, no_content, run, with_state};
 use crate::{
     auth::{Session, auth, csrf},
     error::{AppError, AppResult, is_unique_violation},
+    limit,
     state::AppState,
 };
 
@@ -146,6 +147,7 @@ async fn list(state: AppState, sess: Session) -> AppResult<Response> {
 
 async fn create(state: AppState, sess: Session, req: ConnectRequest) -> AppResult<Response> {
     let me = sess.user_id;
+    state.limiter.check(limit::FIND, &me.to_string())?;
     let target = sqlx::query_scalar!(
         "SELECT id FROM users WHERE find_name = $1::text::citext",
         req.find_name.trim()
@@ -260,7 +262,7 @@ async fn delete(state: AppState, sess: Session, id: Uuid) -> AppResult<Response>
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(AppError::NotFound)?;
-    remove_shares_between(&mut *tx, conn.requester_id, conn.addressee_id).await?;
+    remove_shares_between(&mut tx, conn.requester_id, conn.addressee_id).await?;
     tx.commit().await?;
     let other = if conn.requester_id == me {
         conn.addressee_id
@@ -271,12 +273,22 @@ async fn delete(state: AppState, sess: Session, id: Uuid) -> AppResult<Response>
     Ok(no_content())
 }
 
-/// Removes every box share between the two users (both directions).
-async fn remove_shares_between(db: impl PgExecutor<'_>, a: Uuid, b: Uuid) -> AppResult<()> {
+/// Removes every box share between the two users (both directions), and where they had
+/// put those boxes on their tables.
+async fn remove_shares_between(db: &mut PgConnection, a: Uuid, b: Uuid) -> AppResult<()> {
     sqlx::query!(
         r#"DELETE FROM box_shares s USING memory_boxes m
            WHERE s.box_id = m.id
              AND ((m.owner_id = $1 AND s.user_id = $2) OR (m.owner_id = $2 AND s.user_id = $1))"#,
+        a,
+        b
+    )
+    .execute(&mut *db)
+    .await?;
+    sqlx::query!(
+        r#"DELETE FROM box_placements p USING memory_boxes m
+           WHERE p.box_id = m.id
+             AND ((m.owner_id = $1 AND p.user_id = $2) OR (m.owner_id = $2 AND p.user_id = $1))"#,
         a,
         b
     )

@@ -1,10 +1,13 @@
 //! Integration tests against the real local Postgres + S3 (`backend-services up`).
-//! Each test is skipped (passes with a note) if the services aren't reachable.
+//! They fail if the services aren't reachable; `SKIP_API_TESTS=1` skips them instead.
 //! Users get a random per-test prefix, so tests don't collide and can run in parallel.
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use storykeep_server::{AppState, api, config::S3Config, state::connect_db, storage::Storage};
+use storykeep_server::{
+    AppState, api, config::S3Config, routes::images::gc_orphans, state::connect_db,
+    storage::Storage,
+};
 use storykeep_shared::{
     ApiError, BoxDetail, BoxItem, BoxRole, BoxStyle, CLIENT_ID_HEADER, Connection,
     ConnectionStatus, ErrorCode, EventTicket, ImageInfo, ItemContent, Me, MemoryBox, PublicUser,
@@ -19,37 +22,38 @@ use warp::{
 
 type Api = BoxedFilter<(WarpResponse,)>;
 
-/// Builds the API filter, or `None` (skip) if Postgres/S3 aren't available.
-async fn setup() -> Option<Api> {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
-        eprintln!("DATABASE_URL not set; skipping");
-        return None;
-    };
-    let db = match connect_db(&url).await {
-        Ok(db) => db,
-        Err(e) => {
-            eprintln!("Postgres unreachable ({e:#}); skipping");
-            return None;
-        }
-    };
-    let s3 = match S3Config::from_env() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("S3 not configured ({e:#}); skipping");
-            return None;
-        }
-    };
-    let storage = Storage::new(&s3).await.expect("s3 client");
-    if let Err(e) = storage.ensure_bucket().await {
-        eprintln!("S3 unreachable ({e:#}); skipping");
+/// The server's state on the real services. Fails if they aren't reachable, unless
+/// `SKIP_API_TESTS` is set: then `None` (skip).
+async fn setup_state() -> Option<AppState> {
+    if std::env::var_os("SKIP_API_TESTS").is_some() {
+        eprintln!("SKIP_API_TESTS is set; skipping");
         return None;
     }
-    Some(api(AppState {
+    const HINT: &str = "the API tests need Postgres and S3 running (`backend-services up`, \
+                        or set SKIP_API_TESTS=1 to go without them)";
+    let url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| panic!("DATABASE_URL is not set: {HINT}"));
+    let db = connect_db(&url)
+        .await
+        .unwrap_or_else(|e| panic!("Postgres unreachable ({e:#}): {HINT}"));
+    let s3 = S3Config::from_env().unwrap_or_else(|e| panic!("S3 not configured ({e:#}): {HINT}"));
+    let storage = Storage::new(&s3).await.expect("s3 client");
+    storage
+        .ensure_bucket()
+        .await
+        .unwrap_or_else(|e| panic!("S3 unreachable ({e:#}): {HINT}"));
+    Some(AppState {
         db,
         storage,
         cookie_secure: false,
+        trust_proxy: true,
         events: Default::default(),
-    }))
+        limiter: Default::default(),
+    })
+}
+
+async fn setup() -> Option<Api> {
+    setup_state().await.map(api)
 }
 
 macro_rules! setup_or_skip {
@@ -1208,4 +1212,185 @@ async fn live_events_reach_the_other_side_but_not_the_sender() {
         .await
         .expect("socket still open after logout");
     assert!(closed.is_err() || closed.is_ok_and(|m| m.is_close()));
+}
+
+#[tokio::test]
+async fn disconnecting_forgets_where_shared_boxes_stood() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut owner, _) = Client::register(&api, &p, "olivia").await;
+    let (mut friend, friend_me) = Client::register(&api, &p, "fred").await;
+    let b = owner.create_box("Shared").await;
+    let mine = friend.create_box("Fred's own").await;
+    let share = format!("/api/boxes/{}/shares/{}", b.id, friend_me.id);
+    let find = format!("{p} fred");
+    let spot = json!({ "x": 1.0, "z": 1.0, "rotation": 0.0 });
+
+    let conn = connect(&mut owner, &mut friend, &find).await;
+    owner
+        .empty("PUT", &share)
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    for id in [b.id, mine.id] {
+        friend
+            .put(&format!("/api/boxes/{id}/placement"), &spot)
+            .await
+            .expect(StatusCode::NO_CONTENT);
+    }
+    owner
+        .empty("DELETE", &format!("/api/connections/{}", conn.id))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+
+    connect(&mut owner, &mut friend, &find).await;
+    owner
+        .empty("PUT", &share)
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    let boxes: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(StatusCode::OK).json();
+    let placed = |id| boxes.iter().find(|x| x.id == id).unwrap().placement;
+    assert!(placed(b.id).is_none());
+    // Only the shared box: Fred's own stays where he put it.
+    assert!(placed(mine.id).is_some());
+}
+
+#[tokio::test]
+async fn login_attempts_are_limited_per_address_and_account() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut alice, _) = Client::register(&api, &p, "alice").await;
+    let try_login = async |from: &str, password: &str| {
+        let mut c = Client::anon(&api);
+        let r = c
+            .req("POST", "/api/auth/login")
+            .header("x-forwarded-for", from)
+            .json(&json!({ "username": format!("{p}_alice"), "password": password }));
+        c.send(r).await
+    };
+    // One that works starts the count over.
+    for round in 0..2 {
+        for _ in 0..9 {
+            try_login("10.1.1.1", "wrong password")
+                .await
+                .expect(StatusCode::UNAUTHORIZED);
+        }
+        if round == 0 {
+            try_login("10.1.1.1", "correct horse")
+                .await
+                .expect(StatusCode::OK);
+        }
+    }
+    try_login("10.1.1.1", "wrong password")
+        .await
+        .expect(StatusCode::UNAUTHORIZED);
+    let r = try_login("10.1.1.1", "correct horse")
+        .await
+        .expect(StatusCode::TOO_MANY_REQUESTS);
+    assert!(r.headers.contains_key("retry-after"));
+    assert_eq!(r.error().code, ErrorCode::TooManyRequests);
+    // The address is what our proxy says, not what the client claims; Alice can still log
+    // in from elsewhere, and stays logged in.
+    try_login("10.9.9.9, 10.1.1.1", "correct horse")
+        .await
+        .expect(StatusCode::TOO_MANY_REQUESTS);
+    try_login("10.2.2.2", "correct horse")
+        .await
+        .expect(StatusCode::OK);
+    alice.get("/api/me").await.expect(StatusCode::OK);
+}
+
+#[tokio::test]
+async fn looking_people_up_is_limited() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut alice, _) = Client::register(&api, &p, "alice").await;
+    for _ in 0..60 {
+        alice
+            .get("/api/users/find?name=nobody-at-all")
+            .await
+            .expect(StatusCode::NOT_FOUND);
+    }
+    alice
+        .get("/api/users/find?name=nobody-at-all")
+        .await
+        .expect(StatusCode::TOO_MANY_REQUESTS);
+    alice
+        .post("/api/connections", &json!({ "find_name": "nobody" }))
+        .await
+        .expect(StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_new_display_name_reaches_connections_live() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut alice, _) = Client::register(&api, &p, "alice").await;
+    let (mut bob, _) = Client::register(&api, &p, "bob").await;
+    connect(&mut bob, &mut alice, &format!("{p} alice")).await;
+    let ticket: EventTicket = alice
+        .empty("POST", "/api/events/ticket")
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    let mut ws = warp::test::ws()
+        .path(&format!("/api/events/socket?ticket={}", ticket.ticket))
+        .handshake(api.clone())
+        .await
+        .expect("handshake");
+    assert!(matches!(
+        next_event(&mut ws).await,
+        ServerEvent::Hello { .. }
+    ));
+    bob.patch("/api/me", &json!({ "display_name": "Robert" }))
+        .await
+        .expect(StatusCode::OK);
+    assert_eq!(next_event(&mut ws).await, ServerEvent::Connections);
+    assert_eq!(next_event(&mut ws).await, ServerEvent::Boxes);
+    let conns: Vec<Connection> = alice
+        .get("/api/connections")
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(conns[0].user.display_name, "Robert");
+}
+
+#[tokio::test]
+async fn image_gc_tries_again_when_the_store_fails() {
+    let Some(state) = setup_state().await else {
+        return;
+    };
+    let api = api(state.clone());
+    let p = prefix();
+    let (mut alice, _) = Client::register(&api, &p, "alice").await;
+    let img: ImageInfo = alice
+        .upload("a.png", TINY_PNG)
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    sqlx::query("UPDATE images SET created_at = now() - interval '2 days' WHERE id = $1")
+        .bind(img.id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let left = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM images WHERE id = $1")
+            .bind(img.id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap()
+    };
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+
+    // A store nobody answers at.
+    let mut s3 = S3Config::from_env().unwrap();
+    s3.endpoint = "http://127.0.0.1:9".to_owned();
+    let broken = AppState {
+        storage: Storage::new(&s3).await.unwrap(),
+        ..state.clone()
+    };
+    gc_orphans(&broken, day).await.unwrap();
+    assert_eq!(left().await, 1);
+
+    gc_orphans(&state, day).await.unwrap();
+    assert_eq!(left().await, 0);
 }

@@ -7,7 +7,7 @@ with the matching status code. IDs are UUIDs.
 ## Session cookie
 
 `sk_session=<base64url 32 random bytes>; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`
-(+ `Secure` when `COOKIE_SECURE=true`). The DB stores only `sha256(token)`. Sessions slide:
+(+ `Secure` when `COOKIE_SECURE` is on: the default unless the server listens on localhost only). The DB stores only `sha256(token)`. Sessions slide:
 `last_seen_at` / `expires_at` are bumped on use (at most once a minute). Logout deletes the row
 and clears the cookie.
 
@@ -15,6 +15,13 @@ The client is served from the same origin as the API (trunk proxies `/api` in de
 server serves `dist/` in prod), so no CORS is needed. State-changing requests
 (POST/PUT/PATCH/DELETE) must carry `X-Requested-With: storykeep` as CSRF protection;
 the server rejects them with 403 otherwise.
+
+## Rate limits
+
+Too many tries get a 429 (`too_many_requests`) with `Retry-After`: login, 10 failures per
+address and account and 100 tries per address in 15 minutes; registration, 30 per address an
+hour; looking people up (`/api/users/find` and `POST /api/connections` together), 60 per user
+a minute. Counted in the server's memory (`crates/server/src/limit.rs`).
 
 ## Routes
 
@@ -29,7 +36,7 @@ the server rejects them with 403 otherwise.
 | GET | /api/connections | – | Vec\<Connection\> | pending (both directions) + accepted |
 | POST | /api/connections | ConnectRequest | 201 Connection | if the other user already has a pending request to the caller, it becomes accepted. 409 if already connected/pending. 400 on self |
 | POST | /api/connections/{id}/accept | – | Connection | addressee only |
-| DELETE | /api/connections/{id} | – | 204 | either side; also removes box_shares between the two users |
+| DELETE | /api/connections/{id} | – | 204 | either side; also removes box_shares between the two users, and where they had put those boxes |
 | GET | /api/boxes | – | Vec\<MemoryBox\> | owned + shared with caller (the client lays them out on one tabletop; there is no visiting other users). Each carries `on_lid`: its items on top of the lid, shown even while it is shut |
 | POST | /api/boxes | CreateBoxRequest | 201 MemoryBox | |
 | GET | /api/boxes/{id} | – | BoxDetail | owner or shared |
@@ -62,8 +69,8 @@ each time. A socket whose session has ended (logout, expiry) is closed.
 
 | Event | To | Client does |
 |---|---|---|
-| `connections` | both sides of a request / accept / removal | `GET /api/connections` |
-| `boxes` | a box's members when it is deleted; the user a box is shared with or unshared from; both sides when a connection is removed; my other tabs on create / placement | `GET /api/boxes` |
+| `connections` | both sides of a request / accept / removal; everybody who sees my name when I change it | `GET /api/connections` |
+| `boxes` | a box's members when it is deleted; the user a box is shared with or unshared from; both sides when a connection is removed; my other tabs on create / placement; everybody who sees my name when I change it | `GET /api/boxes` |
 | `box_shares` | my other tabs when I share / unshare; the owner when someone takes a box shared with them off their table | `GET /api/boxes/{id}` if open |
 | `box_updated` | box members on rename / restyle | takes name, style, appearance |
 | `item_created`, `item_updated`, `item_deleted` | box members | applies the item (open box contents, or a shut box's `on_lid` / `item_count`) |

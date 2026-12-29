@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 use sqlx::PgPool;
-use storykeep_shared::{Me, PublicUser, UpdateMeRequest};
+use storykeep_shared::{Me, PublicUser, ServerEvent, UpdateMeRequest};
 use uuid::Uuid;
 use warp::{Filter, filters::BoxedFilter, reply::Response};
 
@@ -10,6 +10,7 @@ use super::{json, json_body, run, with_cookie, with_state};
 use crate::{
     auth::{Session, auth, csrf, session::session_cookie},
     error::{AppError, AppResult, is_unique_violation},
+    limit,
     state::AppState,
     validate,
 };
@@ -94,7 +95,39 @@ async fn patch_me(state: AppState, sess: Session, req: UpdateMeRequest) -> AppRe
             e.into()
         }
     })?;
+    if display_name.is_some() {
+        let others = who_sees(&state.db, sess.user_id).await?;
+        for event in [ServerEvent::Connections, ServerEvent::Boxes] {
+            state
+                .events
+                .publish(others.iter().copied(), &event, sess.client);
+        }
+    }
     Ok(json(&load_me(&state.db, sess.user_id).await?))
+}
+
+/// Everybody shown the name of `me`: connections (asked or accepted) and whoever has a
+/// box in common with them (its owner's and its items' authors' names are on it).
+async fn who_sees(db: &PgPool, me: Uuid) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar!(
+        r#"WITH mine AS (
+             SELECT id FROM memory_boxes WHERE owner_id = $1
+             UNION
+             SELECT box_id FROM box_shares WHERE user_id = $1
+           ), others AS (
+             SELECT requester_id AS id FROM connections WHERE addressee_id = $1
+             UNION
+             SELECT addressee_id FROM connections WHERE requester_id = $1
+             UNION
+             SELECT owner_id FROM memory_boxes WHERE id IN (SELECT id FROM mine)
+             UNION
+             SELECT user_id FROM box_shares WHERE box_id IN (SELECT id FROM mine)
+           )
+           SELECT id AS "id!" FROM others WHERE id <> $1"#,
+        me
+    )
+    .fetch_all(db)
+    .await?)
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,7 +135,10 @@ struct FindQuery {
     name: String,
 }
 
-async fn find_user(state: AppState, _sess: Session, q: FindQuery) -> AppResult<Response> {
+async fn find_user(state: AppState, sess: Session, q: FindQuery) -> AppResult<Response> {
+    state
+        .limiter
+        .check(limit::FIND, &sess.user_id.to_string())?;
     let name = q.name.trim();
     let user = sqlx::query_as!(
         PublicUser,

@@ -3,12 +3,13 @@
 //! Modules: `config` (env), `state` (DB pool/migrations/S3 wiring), `storage` (S3),
 //! `auth` (sessions, passwords, CSRF), `routes` (one module per API area),
 //! `validate` (input limits), `error` (`ApiError` mapping), `events` (live updates over
-//! WebSockets).
+//! WebSockets), `limit` (rate limits).
 
 pub mod auth;
 pub mod config;
 pub mod error;
 pub mod events;
+pub mod limit;
 pub mod routes;
 pub mod state;
 pub mod storage;

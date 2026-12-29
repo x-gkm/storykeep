@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT o.id FROM images o\n           WHERE o.created_at < now() - make_interval(secs => $1)\n             AND NOT EXISTS (SELECT 1 FROM box_items i WHERE i.image_id = o.id)\n           ORDER BY random()\n           LIMIT 500",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "images",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6604f5787b8881309ed8e6609017e715265359d65f8385e856c1ace12e8e82c7"
+}
