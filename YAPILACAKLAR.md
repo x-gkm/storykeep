@@ -67,4 +67,5 @@
 - [x] CI dosyası yazıldı (`.github/workflows/ci.yml`)
 - [ ] CI'ın GitHub'da ilk kez çalışması (push gerekiyor)
 - [x] Değişiklikler `fixes-zoom-deploy` dalında commit edildi
-- [ ] Dalın GitHub'a gönderilmesi ve pull request
+- [x] Dalın GitHub'a gönderilmesi
+- [ ] Pull request açılması
