@@ -24,11 +24,13 @@ contributor, editor; table in `docs/api.md`). **Ask `BoxRole::can_add` / `can_ed
   lifted to stay above the table; the box and item cards keep their size and place on screen as you zoom and slide out of the box's way,
   `editor::CardsBeside`). No card scrolls as a whole: each grows to fit, and only a long part of it
   scrolls (the box card's Customize tab, a long note on the item card, the friends card's lists of people), via `panels::scroll_area`, which keeps the wheel while it can scroll. Only the
-  logo/menu, toasts and box name tags are screen-space. Bare paper on a card passes clicks, drags and unused wheel scrolling on to
-  the camera; only widgets take the pointer (`UiPointer`). Camera: left drag pans, right
+  logo/menu, toasts and box name tags are screen-space. Bare paper on a card passes clicks and drags on to
+  the camera; only widgets take the pointer (`UiPointer`). The wheel (or a pinch) over a card zooms
+  the card, up to what fits on screen (`Panels::zoom_by`). Camera: left drag pans, right
   drag orbits (yaw + tilt), wheel zooms. Look: `docs/artstyle.jpeg`.
-- Boxes sit on one tabletop (mine, then ones shared with me; a shared box is the same box
-  for everyone). Each user arranges their own table: dragging a box moves it, its brass corner
+- One box stands on the table at a time (`Room::on_table`, remembered in the browser); the others
+  are chosen from the menu or with the arrows below. A shared box is the same box
+  for everyone. A box being moved is lifted, leans and drops (`boxes::Swing`). Each user arranges their own table: dragging a box moves it, its brass corner
   knob turns it, saved per user as `BoxPlacement`. Items have an `ItemTransform` any box
   member but a viewer may change (the item picked up gets its own card, `PanelKind::Item`, left of the
   box); its `surface` puts them on the floor, a wall, or the lid (inside or

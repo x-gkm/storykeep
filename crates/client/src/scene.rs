@@ -9,10 +9,10 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use storykeep_shared::{Appearance, BoxDims, BoxStyle, Rgba};
 
 use crate::boxes::{deselect_on_table_click, material_from_appearance};
-use crate::camera::{FocusCamera, OrbitCamera};
+use crate::camera::{CameraControl, FocusCamera, OrbitCamera};
 use crate::model::{BoxModel, BoxModels, interior, spawn_model};
 use crate::state::AppState;
-use crate::textures::{cloth_normals, tile_image};
+use crate::textures::{cloth_normals, tile_image, wear_cloth};
 use crate::web;
 
 /// The dark of the room (the clear colour; the fog ends up the same, see [`fog_color`]).
@@ -115,9 +115,10 @@ fn apply_cloth(
     };
     commands.remove_resource::<ClothLoading>();
     match result {
-        Ok(rgba) => {
+        Ok(mut rgba) => {
             if let Some(mut m) = materials.get_mut(&loading.material) {
                 let size = CLOTH_PIXELS as usize;
+                wear_cloth(size, &mut rgba);
                 m.normal_map_texture = Some(images.add(cloth_normals(size, &rgba)));
                 m.base_color_texture = Some(images.add(tile_image(size, rgba, true)));
                 m.base_color = CLOTH_TINT;
@@ -192,11 +193,11 @@ fn spawn_table(
         Lamp,
         SpotLight {
             color: Color::srgb(1.0, 0.93, 0.84),
-            intensity: 1_300_000.0,
+            intensity: 2_100_000.0,
             range: 30.0,
             radius: 0.4,
-            outer_angle: 0.9,
-            inner_angle: 0.25,
+            outer_angle: 0.62,
+            inner_angle: 0.12,
             shadow_maps_enabled: true,
             ..default()
         },
@@ -226,13 +227,24 @@ fn fade_far_table(mut camera: Single<(&OrbitCamera, &mut DistanceFog)>) {
     }
 }
 
-fn follow_lamp(camera: Single<&OrbitCamera>, mut lamp: Single<&mut Transform, With<Lamp>>) {
-    let target = Vec3::new(camera.target.x, 0.0, camera.target.z);
-    let height = 3.0 + camera.distance * 0.8;
-    // Over the viewer's left shoulder, wherever they look from: shadows fall to the
-    // right, where they are seen.
-    let offset =
-        Quat::from_rotation_y(camera.yaw) * Vec3::new(-height * 0.6, height, height * 0.55);
+/// The lamp hangs over the table, to the left and in front. It stays put while something
+/// is moved about under it or the view turns, so that light and shadows belong to the
+/// table; only slowly does it come along to where you look.
+fn follow_lamp(
+    camera: Single<&OrbitCamera>,
+    control: Res<CameraControl>,
+    time: Res<Time>,
+    mut over: Local<Option<Vec3>>,
+    mut lamp: Single<&mut Transform, With<Lamp>>,
+) {
+    let wanted = Vec3::new(camera.target.x, 0.0, camera.target.z);
+    let target = over.get_or_insert(wanted);
+    // A little way off is still well lit.
+    if !control.grabbed && target.distance(wanted) > 1.2 {
+        *target = target.lerp(wanted, 1.0 - (-time.delta_secs() * 1.2).exp());
+    }
+    let target = *target;
+    let offset = Vec3::new(-3.0, 4.9, 2.4);
     let pose = Transform::from_translation(target + offset).looking_at(target, Vec3::Y);
     if **lamp != pose {
         **lamp = pose;
@@ -253,6 +265,9 @@ fn room_radiance(d: Vec3, lamp: bool) -> Vec3 {
     if lamp {
         let to_lamp = Vec3::new(0.1, 1.0, 0.35).normalize();
         c += Vec3::new(1.0, 0.93, 0.84) * (10.0 * (d.dot(to_lamp) - 1.0)).exp() * 1.8;
+        // A dim window behind the viewer, for brass and lacquer to catch.
+        let to_window = Vec3::new(-0.55, 0.35, 1.0).normalize();
+        c += Vec3::new(0.62, 0.66, 0.74) * (14.0 * (d.dot(to_window) - 1.0)).exp();
     }
     c
 }

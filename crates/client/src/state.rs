@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::api::{Api, ApiReply};
 use crate::editor::PendingSaves;
 use crate::lang::{t, tf};
+use crate::web;
 
 #[derive(States, Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppState {
@@ -36,9 +37,45 @@ pub struct Room {
     /// is the very same box for everybody it is shared with).
     pub boxes: Vec<MemoryBox>,
     pub loading: bool,
+    /// The box I put on the table (see [`Room::on_table`]).
+    chosen: Option<Uuid>,
 }
 
+/// Where the box on the table is remembered in this browser.
+const CHOSEN_KEY: &str = "storykeep-box";
+
 impl Room {
+    /// The one box standing on the table: the one chosen last, else the first. The others
+    /// wait in the menu.
+    pub fn on_table(&self) -> Option<&MemoryBox> {
+        self.chosen
+            .and_then(|id| self.get(id))
+            .or(self.boxes.first())
+    }
+
+    /// Whether box `id` is the one on the table.
+    pub fn is_on_table(&self, id: Uuid) -> bool {
+        self.on_table().is_some_and(|b| b.id == id)
+    }
+
+    /// Puts another box on the table.
+    pub fn put_on_table(&mut self, id: Uuid) {
+        self.chosen = Some(id);
+        web::remember(CHOSEN_KEY, &id.to_string());
+    }
+
+    /// The box `step` places after (or before) the one on the table, going round.
+    pub fn neighbour(&self, step: isize) -> Option<Uuid> {
+        let n = self.boxes.len() as isize;
+        let at = self.position_on_table()? as isize;
+        Some(self.boxes[(at + step).rem_euclid(n) as usize].id)
+    }
+
+    pub fn position_on_table(&self) -> Option<usize> {
+        let id = self.on_table()?.id;
+        self.boxes.iter().position(|b| b.id == id)
+    }
+
     pub fn get(&self, id: Uuid) -> Option<&MemoryBox> {
         self.boxes.iter().find(|b| b.id == id)
     }
@@ -155,6 +192,7 @@ fn reset_user_data(
 
 fn enter_room(mut room: ResMut<Room>, api: Res<Api>) {
     room.loading = true;
+    room.chosen = web::recall(CHOSEN_KEY).and_then(|id| id.parse().ok());
     api.load_boxes();
 }
 
@@ -235,6 +273,7 @@ fn handle_room_replies(
                         .position(|x| x.role != BoxRole::Owner)
                         .unwrap_or(room.boxes.len());
                     room.boxes.insert(at, b.clone());
+                    room.put_on_table(b.id);
                     selection.selected = Some(b.id);
                     toasts.info(tf("Created \u{201c}{}\u{201d}", &[&b.name]));
                 }
@@ -253,6 +292,7 @@ fn handle_room_replies(
             ApiReply::BoxRestored(result) => match result {
                 Ok(b) => {
                     toasts.info(tf("\u{201c}{}\u{201d} is back on your table", &[&b.name]));
+                    room.put_on_table(b.id);
                     api.load_boxes();
                 }
                 Err(e) => toasts.error(tf("Could not put it back: {}", &[e])),

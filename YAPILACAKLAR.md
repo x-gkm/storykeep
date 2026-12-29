@@ -48,6 +48,10 @@
 - [x] Kutuların altında yumuşak gölge, yandan gelen lamba ışığı
 - [x] İlk açılıştaki uzun donma giderildi (bu bilgisayarda 32 saniyeden 4 saniyeye)
 - [x] Yavaş cihazda kalite kendiliğinden düşüyor
+- [x] Masada tek kutu, diğerleri menüden veya alttaki oklarla seçiliyor
+- [x] Kartlar tekerlekle, kıstırmayla veya − / + ile büyüyor, fotoğraf kartta büyük görünüyor
+- [x] Taşınan kutu kalkıyor, eğiliyor, masaya iniyor; gölgesi ve ışık masaya bağlı
+- [x] Yıpranmış örtü, eski pirinç, köşelere doğru kararan ışık
 - [ ] Telefonda akıcılık denemesi
 
 ## 4. Yayına alma (deploy)
@@ -65,7 +69,7 @@
 ## 5. Depo
 
 - [x] CI dosyası yazıldı (`.github/workflows/ci.yml`)
-- [ ] CI'ın GitHub'da ilk kez çalışması (push gerekiyor)
+- [x] CI GitHub'da çalıştı, testler yeşil
 - [x] Değişiklikler `fixes-zoom-deploy` dalında commit edildi
 - [x] Dalın GitHub'a gönderilmesi
-- [ ] Pull request açılması
+- [x] Pull request açıldı (#1)

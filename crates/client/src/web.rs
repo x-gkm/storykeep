@@ -66,15 +66,8 @@ const LANGUAGE_KEY: &str = "storykeep-language";
 /// The language chosen here before, else the browser's own.
 pub fn restore_language() {
     use crate::lang::{Lang, set};
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let saved = window
-        .local_storage()
-        .ok()
-        .flatten()
-        .and_then(|s| s.get_item(LANGUAGE_KEY).ok().flatten());
-    let code = saved.or_else(|| window.navigator().language());
+    let browser = || web_sys::window().and_then(|w| w.navigator().language());
+    let code = recall(LANGUAGE_KEY).or_else(browser);
     set(if code.is_some_and(|c| c.starts_with("tr")) {
         Lang::Tr
     } else {
@@ -84,9 +77,22 @@ pub fn restore_language() {
 
 pub fn choose_language(lang: crate::lang::Lang) {
     crate::lang::set(lang);
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = storage.set_item(LANGUAGE_KEY, lang.code());
+    remember(LANGUAGE_KEY, lang.code());
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// Keeps a small setting in this browser (if it lets us).
+pub fn remember(key: &str, value: &str) {
+    if let Some(storage) = storage() {
+        let _ = storage.set_item(key, value);
     }
+}
+
+pub fn recall(key: &str) -> Option<String> {
+    storage()?.get_item(key).ok().flatten()
 }
 
 thread_local! {

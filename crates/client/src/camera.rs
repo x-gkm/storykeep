@@ -18,7 +18,7 @@ use bevy::render::view::Tonemapping;
 use bevy::window::PrimaryWindow;
 use bevy_egui::PrimaryEguiContext;
 
-use crate::panels::ON_TOP_LAYER;
+use crate::panels::{ON_TOP_LAYER, PanelKind, Panels};
 use crate::scene::{LOGIN_VIEW, environment_map, fog_color};
 use crate::state::{AppState, Selection};
 use crate::ui::UiPointer;
@@ -107,6 +107,8 @@ pub struct CameraControl {
     mouse_at: Option<Vec2>,
     /// The fingers came down on a widget: they are not for the camera.
     touch_on_ui: bool,
+    /// The card the fingers came down on: pinching zooms it.
+    touch_panel: Option<PanelKind>,
     /// Distance and angle between two fingers last frame.
     pinch: Option<(f32, f32)>,
 }
@@ -344,16 +346,13 @@ fn mouse_input(
         // The wheel belongs to whatever is held (it turns a box being moved).
         return;
     }
-    // Over a card the wheel goes to its egui first; what no scroll area used comes back
-    // here as `ui.scroll` (the same physical pixels), zooming on the middle of the view.
-    let (lines, anchor) = if ui.over_panel || ui.over_ui {
-        let lines = ui.scroll / (PIXELS_PER_LINE * aim.window.scale_factor());
-        (lines, None)
-    } else {
-        let anchor = cursor.and_then(|c| aim.zoom_anchor(&cam, c));
-        (wheel_lines(&scroll, &aim.window), anchor)
-    };
+    // Over a card the wheel is the card's: it scrolls or zooms it (`panels::card`).
+    if ui.panel.is_some() || ui.over_ui {
+        return;
+    }
+    let lines = wheel_lines(&scroll, &aim.window);
     if lines != 0.0 {
+        let anchor = cursor.and_then(|c| aim.zoom_anchor(&cam, c));
         zoom(&mut cam, zoom_factor(lines), anchor);
     }
 }
@@ -363,6 +362,7 @@ fn touch_input(
     ui: Res<UiPointer>,
     aim: Aim,
     mut control: ResMut<CameraControl>,
+    mut panels: ResMut<Panels>,
     mut cam: Single<&mut OrbitCamera>,
 ) {
     if touches.any_just_pressed() {
@@ -370,6 +370,7 @@ fn touch_input(
         if touches.iter().count() == 1 {
             control.moved = false;
             control.touch_on_ui = ui.over_ui;
+            control.touch_panel = ui.panel;
         }
         control.pinch = None;
     }
@@ -397,6 +398,16 @@ fn touch_input(
             // Pinch to zoom, twist to turn, move both fingers to pan.
             let span = b.position() - a.position();
             let (dist, angle) = (span.length(), span.y.atan2(span.x));
+            if let Some(kind) = control.touch_panel {
+                if let Some((was, _)) = control.pinch
+                    && was > 1.0
+                {
+                    panels.zoom_by(kind, dist / was);
+                }
+                control.pinch = Some((dist, angle));
+                control.moved = true;
+                return;
+            }
             if let Some((prev_dist, prev_angle)) = control.pinch
                 && dist > 1.0
             {

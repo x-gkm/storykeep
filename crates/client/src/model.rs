@@ -134,9 +134,10 @@ fn on_model_ready(
     let brass = brass
         .get_or_insert_with(|| {
             let mut m = StandardMaterial {
-                base_color: Color::srgb(0.86, 0.66, 0.36),
-                metallic: 1.0,
-                perceptual_roughness: 0.42,
+                // Old brass, dulled: some of it takes light like any other surface.
+                base_color: Color::srgb(0.70, 0.56, 0.33),
+                metallic: 0.55,
+                perceptual_roughness: 0.5,
                 ..default()
             };
             surfaces.metal.put_on(&mut m);

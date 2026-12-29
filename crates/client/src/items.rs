@@ -4,7 +4,7 @@
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy_egui::{EguiContext, egui};
+use bevy_egui::{EguiContext, EguiTextureHandle, EguiUserTextures, egui};
 use chrono::{DateTime, Utc};
 use storykeep_shared::{
     BoxItem, CreateItemRequest, ItemContent, ItemSurface, ItemTransform, MemoryBox,
@@ -30,6 +30,8 @@ use crate::ui::{field_label, kept_for, muted, palette, primary_button, short_dat
 /// Most room a note's text takes on the item card (points): the card doesn't scroll,
 /// the text does when it is longer.
 const NOTE_TEXT_HEIGHT: f32 = 260.0;
+/// Tallest a photo is shown on the item card (points).
+const PHOTO_HEIGHT: f32 = 260.0;
 
 struct EditDraft {
     item_id: Uuid,
@@ -79,6 +81,7 @@ pub struct ItemsState {
 pub struct ItemsUi<'w> {
     state: ResMut<'w, ItemsState>,
     cache: ResMut<'w, ImageCache>,
+    textures: ResMut<'w, EguiUserTextures>,
     api: Res<'w, Api>,
     session: Res<'w, Session>,
     toasts: ResMut<'w, Toasts>,
@@ -571,7 +574,18 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
                     });
                 }
             }
-            ItemContent::Image { caption, .. } => {
+            ItemContent::Image { image, caption } => {
+                if let Some(ready) = p.cache.ready(image.id) {
+                    let [w, h] = ready.size.map(|s| s.max(1) as f32);
+                    let id = p
+                        .textures
+                        .add_image(EguiTextureHandle::Weak(ready.bevy.id()));
+                    let width = ui.available_width().min(PHOTO_HEIGHT * w / h);
+                    ui.add(
+                        egui::Image::new((id, egui::vec2(width, width * h / w)))
+                            .corner_radius(4),
+                    );
+                }
                 if !caption.is_empty() {
                     ui.label(egui::RichText::new(caption).italics());
                 }

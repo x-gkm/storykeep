@@ -421,16 +421,16 @@ fn sync_cards(
     }
 }
 
-/// The items each box shows: everything in the open box, what lies on the lid of the
-/// others.
+/// The items the box on the table shows: everything in it while open, else what lies on
+/// its lid.
 fn on_show<'a>(
     open: &'a OpenBox,
     selection: &Selection,
     room: &'a Room,
 ) -> Vec<(&'a MemoryBox, &'a [BoxItem])> {
     let open_box = shown(open, selection, room);
-    room.boxes
-        .iter()
+    room.on_table()
+        .into_iter()
         .map(|b| match open_box {
             Some((o, items)) if o.id == b.id => (b, items),
             _ => (b, b.on_lid.as_slice()),

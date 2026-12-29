@@ -1,5 +1,5 @@
-//! 3D memory boxes on the tabletop: keeps one entity per box in [`Room`] in sync with its
-//! data, lays them out in rows, hover/select via Bevy picking, the lid swinging open
+//! The 3D memory box on the tabletop (one at a time, see [`Room::on_table`]): keeps its
+//! entity in sync with its data, moving it about, hover/select via Bevy picking, the lid swinging open
 //! (with a warm glow inside) when a box is opened, and floating name tags.
 
 use std::collections::HashMap;
@@ -21,7 +21,6 @@ use crate::camera::{
 };
 use crate::contents::{self, ItemFocus, LidDown, ShutLid};
 use crate::editor::{beside_box, box_card_placement};
-use crate::footprint::{self, Footprint};
 use crate::model::{BoxModel, BoxModels, spawn_model};
 use crate::panels::{PanelKind, PanelPlacement};
 use crate::state::{AppState, OpenBox, Room, Selection};
@@ -107,7 +106,7 @@ pub fn material_from_appearance(a: &Appearance) -> StandardMaterial {
 // ---------------------------------------------------------------------------------------
 
 /// Where each box stands on the tabletop: where I put it ([`MemoryBox::placement`]),
-/// else its slot in the automatic layout.
+/// else the middle.
 #[derive(Resource, Default)]
 pub struct BoxLayout(HashMap<Uuid, BoxPlacement>);
 
@@ -121,61 +120,23 @@ impl BoxLayout {
     }
 }
 
-/// Gap between neighbouring boxes.
-const GAP: f32 = 0.55;
-
-/// Boxes I haven't put anywhere stand in rows, front row first, each row centered;
-/// mine come before shared ones.
+/// A box stands where I put it, else in the middle.
 fn layout_boxes(room: Res<Room>, mut layout: ResMut<BoxLayout>) {
     if !room.is_changed() {
         return;
     }
-    let n = room.boxes.len();
-    let cols = ((n as f32 * 1.6).sqrt().ceil() as usize).clamp(1, 6);
-    let mut spots = HashMap::new();
-    let mut z = 0.0;
-    for row in room.boxes.chunks(cols) {
-        let widths: Vec<f32> = row.iter().map(|b| dims_of(b).width).collect();
-        let depth = row.iter().map(|b| dims_of(b).depth).fold(0.0, f32::max);
-        let total: f32 = widths.iter().sum::<f32>() + GAP * (row.len() as f32 - 1.0);
-        let mut x = -total * 0.5;
-        for (b, w) in row.iter().zip(widths) {
-            let auto = BoxPlacement {
-                x: x + w * 0.5,
-                z,
+    layout.0 = room
+        .boxes
+        .iter()
+        .map(|b| {
+            let middle = BoxPlacement {
+                x: 0.0,
+                z: 0.0,
                 rotation: 0.0,
             };
-            spots.insert(b.id, b.placement.unwrap_or(auto));
-            x += w + GAP;
-        }
-        // Rows recede from the camera.
-        z -= depth + GAP;
-    }
-    // No two boxes overlap: the ones I put somewhere stay (in order), the rest step
-    // aside to the nearest free spot.
-    let mut settled: Vec<Footprint> = Vec::with_capacity(n);
-    let placed = room.boxes.iter().filter(|b| b.placement.is_some());
-    let auto = room.boxes.iter().filter(|b| b.placement.is_none());
-    for b in placed.chain(auto) {
-        let Some(spot) = spots.get_mut(&b.id) else {
-            continue;
-        };
-        let fp = Footprint::new(dims_of(b), *spot);
-        let at = footprint::nearest_free(fp, &settled, PAN_LIMIT);
-        spot.x = at.x;
-        spot.z = at.y;
-        settled.push(Footprint::new(dims_of(b), *spot));
-    }
-    layout.0 = spots;
-}
-
-/// Footprints of every box on the table but `id`.
-fn others(room: &Room, layout: &BoxLayout, id: Uuid) -> Vec<Footprint> {
-    room.boxes
-        .iter()
-        .filter(|b| b.id != id)
-        .filter_map(|b| Some(Footprint::new(dims_of(b), layout.spot(b.id)?)))
-        .collect()
+            (b.id, b.placement.unwrap_or(middle))
+        })
+        .collect();
 }
 
 fn spot_transform(p: BoxPlacement) -> Transform {
@@ -199,8 +160,10 @@ struct Dragging {
     id: Uuid,
     /// Screen position of the press.
     press: Vec2,
-    /// Box position minus the table point grabbed (x, z).
+    /// Box position minus the point grabbed (x, z).
     offset: Vec2,
+    /// How high above the table it was grabbed: that point stays under the pointer.
+    height: f32,
     moved: bool,
     /// Turning it by its knob instead of moving it.
     turn: Option<Turn>,
@@ -266,7 +229,7 @@ fn on_knob_press(
     let (camera, gt) = *camera;
     let (Some(spot), Some(hit)) = (
         layout.spot(knob.box_id),
-        table_point(ev.pointer.position, camera, gt),
+        table_point(ev.pointer.position, camera, gt, 0.0),
     ) else {
         return;
     };
@@ -275,6 +238,7 @@ fn on_knob_press(
         id: knob.box_id,
         press: ev.pointer.position,
         offset: Vec2::ZERO,
+        height: 0.0,
         moved: false,
         turn: Some(Turn {
             center,
@@ -290,10 +254,15 @@ fn on_knob_click(mut ev: On<PointerClick>) {
     ev.propagate(false);
 }
 
-/// The point on the tabletop under a screen position.
-fn table_point(screen: Vec2, camera: &Camera, gt: &GlobalTransform) -> Option<Vec2> {
+/// The point under a screen position, `height` above the tabletop (x, z).
+fn table_point(
+    screen: Vec2,
+    camera: &Camera,
+    gt: &GlobalTransform,
+    height: f32,
+) -> Option<Vec2> {
     let ray = camera.viewport_to_world(gt, screen).ok()?;
-    let dist = ray.intersect_plane(Vec3::ZERO, InfinitePlane3d::new(Vec3::Y))?;
+    let dist = ray.intersect_plane(Vec3::Y * height, InfinitePlane3d::new(Vec3::Y))?;
     let p = ray.get_point(dist);
     Some(Vec2::new(p.x, p.z))
 }
@@ -322,9 +291,10 @@ fn on_press(
         return;
     }
     let (camera, gt) = *camera;
+    let height = ev.hit.position.map_or(0.0, |p| p.y.max(0.0));
     let (Some(at), Some(hit)) = (
         layout.position(id),
-        table_point(ev.pointer.position, camera, gt),
+        table_point(ev.pointer.position, camera, gt, height),
     ) else {
         return;
     };
@@ -332,10 +302,66 @@ fn on_press(
         id,
         press: ev.pointer.position,
         offset: Vec2::new(at.x, at.z) - hit,
+        height,
         moved: false,
         turn: None,
     });
     control.grabbed = true;
+}
+
+/// How high a box is picked up to be moved.
+const LIFT: f32 = 0.07;
+/// How far it leans back from the way it is moved (radians, and per m/s).
+const MAX_LEAN: f32 = 0.13;
+const LEAN: f32 = 0.055;
+/// Picked up and let go it falls (m/s²; less than the real thing: it is a heavy box seen
+/// close) and bounces a little.
+const GRAVITY: f32 = 5.0;
+const BOUNCE: f32 = 0.22;
+
+/// The way a box hangs in the hand and comes down on the table.
+#[derive(Default)]
+struct Swing {
+    /// Bottom above the table, and how fast that changes.
+    lift: f32,
+    fall: f32,
+    /// Where it stood last frame, and its eased speed over the table (x, z).
+    was: Option<Vec2>,
+    speed: Vec2,
+}
+
+impl Swing {
+    fn step(&mut self, held: bool, at: Vec2, dt: f32) {
+        let dt = dt.clamp(1e-3, 0.05);
+        let moved = self.was.map_or(Vec2::ZERO, |was| at - was) / dt;
+        self.was = Some(at);
+        // Put back in line or loaded elsewhere, it isn't being swung.
+        let speed = if held { moved } else { Vec2::ZERO };
+        self.speed += (speed - self.speed) * (1.0 - (-dt * 9.0).exp());
+        if held {
+            self.lift = approach(self.lift, LIFT, dt, 14.0);
+            self.fall = 0.0;
+        } else if self.lift > 0.0 || self.fall != 0.0 {
+            self.fall -= GRAVITY * dt;
+            self.lift += self.fall * dt;
+            if self.lift <= 0.0 {
+                self.lift = 0.0;
+                self.fall = if self.fall < -0.12 {
+                    -self.fall * BOUNCE
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+
+    /// Its bottom trails behind the hand holding it. In the box's own frame, itself
+    /// turned by `rotation`.
+    fn lean(&self, rotation: f32) -> Quat {
+        let v = (self.speed * LEAN).clamp_length_max(MAX_LEAN) * (self.lift / LIFT).min(1.0);
+        let v = Quat::from_rotation_y(-rotation) * Vec3::new(v.x, 0.0, v.y);
+        Quat::from_scaled_axis(Vec3::new(-v.z, 0.0, v.x))
+    }
 }
 
 /// Follows the pointer with the box picked up; saves where it was put down.
@@ -367,12 +393,11 @@ fn drag_box(
         drag.0 = None;
         return;
     };
-    let (Some(mut spot), Some(dims)) = (layout.spot(d.id), room.get(d.id).map(dims_of)) else {
+    let Some(mut spot) = layout.spot(d.id) else {
         control.grabbed = false;
         drag.0 = None;
         return;
     };
-    let was = spot;
     // A knob turns as soon as it is pulled; a box moves once it is clearly dragged.
     let threshold = if d.turn.is_some() { 2.0 } else { 6.0 };
     if !d.moved && screen.distance(d.press) > threshold {
@@ -382,13 +407,13 @@ fn drag_box(
     let (camera, gt) = *camera;
     if let Some(turn) = d.turn {
         if d.moved
-            && let Some(hit) = table_point(screen, camera, gt)
+            && let Some(hit) = table_point(screen, camera, gt, 0.0)
             && hit.distance(turn.center) > 0.02
         {
             spot.rotation = wrap_angle(turn.start + angle_of(hit - turn.center) - turn.from);
         }
     } else if d.moved
-        && let Some(hit) = table_point(screen, camera, gt)
+        && let Some(hit) = table_point(screen, camera, gt, d.height + LIFT)
     {
         let at = (hit + d.offset).clamp_length_max(PAN_LIMIT);
         spot.x = at.x;
@@ -400,34 +425,6 @@ fn drag_box(
         spot.rotation = wrap_angle(spot.rotation + lines.clamp(-3.0, 3.0) * PI / 12.0);
         d.moved = true;
         control.moved = true;
-    }
-    // Boxes don't go through one another: a box being moved slides around the ones in
-    // its way; a turn that would hit one stops short of it.
-    if spot != was {
-        let others = others(&room, &layout, d.id);
-        let fits = |p: BoxPlacement| {
-            let fp = Footprint::new(dims, p);
-            if d.turn.is_some() {
-                footprint::is_free(&fp, &others).then_some(p)
-            } else {
-                footprint::slide_free(fp, &others).map(|at| BoxPlacement {
-                    x: at.x,
-                    z: at.y,
-                    ..p
-                })
-            }
-        };
-        spot = fits(spot)
-            .or_else(|| {
-                // Turned (by the wheel) into something: keep moving, unturned.
-                (spot.rotation != was.rotation)
-                    .then_some(BoxPlacement {
-                        rotation: was.rotation,
-                        ..spot
-                    })
-                    .and_then(fits)
-            })
-            .unwrap_or(was);
     }
     if let Some(b) = room.get(d.id)
         && b.placement != Some(spot)
@@ -468,7 +465,13 @@ pub struct BoxBody {
     appear: f32,
     /// Lid openness, 0 (closed) ..= 1 (open).
     pub lid: f32,
+    swing: Swing,
+    /// The soft dark under it, on the table.
+    contact: Entity,
 }
+
+#[derive(Component)]
+struct ContactShadow;
 
 struct BoxEntity {
     root: Entity,
@@ -518,10 +521,10 @@ fn spawn_knob(
     id: Uuid,
 ) -> Entity {
     let brass = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.78, 0.6, 0.32),
-        metallic: 1.0,
-        perceptual_roughness: 0.3,
-        emissive: LinearRgba::rgb(0.25, 0.18, 0.06),
+        base_color: Color::srgb(0.74, 0.57, 0.31),
+        metallic: 0.7,
+        perceptual_roughness: 0.38,
+        emissive: LinearRgba::rgb(0.05, 0.035, 0.012),
         ..default()
     });
     commands
@@ -567,14 +570,14 @@ fn sync_boxes(
     }
     // Despawn boxes that left the table.
     entities.0.retain(|id, e| {
-        let keep = room.get(*id).is_some();
+        let keep = room.is_on_table(*id);
         if !keep {
             commands.entity(e.root).despawn();
         }
         keep
     });
 
-    for b in &room.boxes {
+    if let Some(b) = room.on_table() {
         let at = layout.spot(b.id).map(spot_transform).unwrap_or_default();
         if let Some(e) = entities.0.get(&b.id) {
             if let Ok(mut t) = roots.get_mut(e.root)
@@ -601,7 +604,7 @@ fn sync_boxes(
             if let Some(mut m) = materials.get_mut(&e.material) {
                 apply_appearance(&mut m, &b.appearance);
             }
-            continue;
+            return;
         }
 
         let material = materials.add(material_from_appearance(&b.appearance));
@@ -636,7 +639,7 @@ fn sync_boxes(
         // The soft dark where it stands on the cloth.
         let foot = b.style.dims();
         let foot = Vec2::new(foot.width, foot.depth) * CONTACT_SHADOW_SCALE;
-        commands.spawn((
+        let contact_entity = commands.spawn((
             Mesh3d(meshes.add(Plane3d::new(Vec3::Y, foot * 0.5))),
             MeshMaterial3d(
                 contact
@@ -651,10 +654,13 @@ fn sync_boxes(
                     .clone(),
             ),
             Transform::from_xyz(0.0, 0.004, 0.0),
-            ChildOf(body),
+            // Stays on the table when the box is lifted.
+            ChildOf(root),
+            ContactShadow,
             Pickable::IGNORE,
             bevy::light::NotShadowCaster,
-        ));
+        ))
+        .id();
         let glow = commands
             .spawn((glow_light(), Transform::default(), ChildOf(body)))
             .id();
@@ -671,6 +677,12 @@ fn sync_boxes(
             pulse: 0.0,
             appear: 0.0,
             lid: 0.0,
+            swing: Swing {
+                // Comes down onto the table.
+                lift: 0.35,
+                ..default()
+            },
+            contact: contact_entity,
         });
         entities.0.insert(
             id,
@@ -709,18 +721,17 @@ fn focus_selected_box(
     }
 }
 
-/// Takes in the whole table once the boxes have (re)loaded, unless a box is open.
+/// Looks at the box on the table when another one is put there, unless it is open.
 fn frame_table_on_load(
     room: Res<Room>,
     layout: Res<BoxLayout>,
     selection: Res<Selection>,
-    mut was_loading: Local<bool>,
+    mut last: Local<Option<Uuid>>,
     mut focus: MessageWriter<FocusCamera>,
 ) {
-    if room.loading {
-        *was_loading = true;
-    } else if *was_loading {
-        *was_loading = false;
+    let now = room.on_table().map(|b| b.id);
+    if *last != now {
+        *last = now;
         if selection.selected.is_none() {
             focus.write(table_view(&room, &layout));
         }
@@ -743,14 +754,13 @@ pub fn box_view(b: &MemoryBox, at: Vec3) -> FocusCamera {
     }
 }
 
-/// Camera taking in every box on the table.
+/// Camera taking in the box on the table.
 pub fn table_view(room: &Room, layout: &BoxLayout) -> FocusCamera {
     let mut min = Vec2::splat(f32::MAX);
     let mut max = Vec2::splat(f32::MIN);
-    for b in &room.boxes {
-        let Some(at) = layout.position(b.id) else {
-            continue;
-        };
+    if let Some(b) = room.on_table()
+        && let Some(at) = layout.position(b.id)
+    {
         let d = dims_of(b);
         min = min.min(Vec2::new(at.x - d.width * 0.5, at.z - d.depth * 0.5));
         max = max.max(Vec2::new(at.x + d.width * 0.5, at.z + d.depth * 0.5));
@@ -765,7 +775,7 @@ pub fn table_view(room: &Room, layout: &BoxLayout) -> FocusCamera {
     let size = (max - min).max(Vec2::splat(1.0));
     FocusCamera {
         target: Vec3::new(center.x, 0.2, center.y),
-        distance: (size.x * 1.0 + size.y * 0.8 + 1.2).clamp(2.5, 16.0),
+        distance: (size.x + size.y * 0.8 + 0.8).clamp(2.4, 16.0),
     }
 }
 
@@ -899,6 +909,17 @@ fn animate_boxes(
             Without<PointLight>,
         ),
     >,
+    mut contacts: Query<
+        (&mut Transform, &MeshMaterial3d<StandardMaterial>),
+        (
+            With<ContactShadow>,
+            Without<TurnKnob>,
+            Without<BoxBody>,
+            Without<BoxRoot>,
+            Without<PointLight>,
+        ),
+    >,
+    layout: Res<BoxLayout>,
     knob_hover: Res<KnobHover>,
     drag: Res<BoxDrag>,
     lid_down: Res<LidDown>,
@@ -906,12 +927,12 @@ fn animate_boxes(
 ) {
     let dt = time.delta_secs();
     let t = time.elapsed_secs();
-    for b in &room.boxes {
+    if let Some(b) = room.on_table() {
         let Some(e) = entities.0.get(&b.id) else {
-            continue;
+            return;
         };
         let Ok((mut body, mut transform)) = bodies.get_mut(e.body) else {
-            continue;
+            return;
         };
         let hovered = selection.hovered == Some(b.id);
         let selected = selection.selected == Some(b.id);
@@ -956,7 +977,31 @@ fn animate_boxes(
         // Springy pop: a damped wobble while `pulse` decays from 1 to 0.
         let pop = pulse * (pulse * 14.0).sin() * 0.12;
         let grow = (1.0 + hover * 0.03 + pop) * appear.max(0.01);
-        let target = Transform::from_scale(Vec3::splat(grow));
+        let spot = layout.spot(b.id);
+        let held = drag
+            .0
+            .as_ref()
+            .is_some_and(|d| d.id == b.id && d.moved && d.turn.is_none());
+        let at = spot.map_or(Vec2::ZERO, |p| Vec2::new(p.x, p.z));
+        body.swing.step(held, at, dt);
+        let lift = body.swing.lift;
+        let target = Transform::from_xyz(0.0, lift, 0.0)
+            .with_rotation(body.swing.lean(spot.map_or(0.0, |p| p.rotation)))
+            .with_scale(Vec3::splat(grow));
+        // Higher up its shadow on the table is wider and fainter.
+        if let Ok((mut tf, material)) = contacts.get_mut(body.contact) {
+            let up = (lift / 0.3).min(1.0);
+            let scale = Vec3::splat((1.0 + up * 0.5) * appear.max(0.01));
+            if tf.scale != scale {
+                tf.scale = scale;
+            }
+            let color = Color::WHITE.with_alpha(1.0 - up * 0.85);
+            if materials.get(&material.0).is_some_and(|m| m.base_color != color)
+                && let Some(mut m) = materials.get_mut(&material.0)
+            {
+                m.base_color = color;
+            }
+        }
         if *transform != target {
             *transform = target;
         }
@@ -1026,7 +1071,7 @@ fn animate_boxes(
     }
 }
 
-/// Paper name tags in front of the boxes (painted behind all other UI).
+/// The paper name tag in front of the box (painted behind all other UI).
 fn name_tags(
     mut contexts: EguiContexts,
     room: Res<Room>,
@@ -1040,13 +1085,12 @@ fn name_tags(
     let ctx = contexts.ctx_mut()?;
     let painter = ctx.layer_painter(egui::LayerId::background());
     let (camera, cam_gt) = *camera;
-    for b in &room.boxes {
-        // While a box is open its card has the stage: no tags.
-        if selection.selected.is_some() {
-            continue;
-        }
+    // While the box is open its card has the stage: no tag.
+    if let Some(b) = room.on_table()
+        && selection.selected.is_none()
+    {
         let Some(root) = entities.0.get(&b.id).and_then(|e| roots.get(e.root).ok()) else {
-            continue;
+            return Ok(());
         };
         let d = dims_of(b);
         // The tag hangs just below the box as you see it, from whatever side you look
@@ -1064,7 +1108,7 @@ fn name_tags(
             }
         }
         if corners.len() < 8 {
-            continue;
+            return Ok(());
         }
         let (left, right, bottom) = corners
             .iter()

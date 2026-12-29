@@ -544,8 +544,8 @@ fn box_card(
             ui.label(muted(t("Drag the box to move it \u{00b7} turn it by the brass knob")).small());
             if original.placement.is_some()
                 && ui
-                    .small_button(t("Back in line"))
-                    .on_hover_text(t("Let the box find its own spot on the table"))
+                    .small_button(t("To the middle"))
+                    .on_hover_text(t("Put the box in the middle of the table"))
                     .clicked()
             {
                 place = Some(None);

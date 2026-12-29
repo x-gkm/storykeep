@@ -37,7 +37,7 @@ a minute. Counted in the server's memory (`crates/server/src/limit.rs`).
 | POST | /api/connections | ConnectRequest | 201 Connection | if the other user already has a pending request to the caller, it becomes accepted. 409 if already connected/pending. 400 on self |
 | POST | /api/connections/{id}/accept | – | Connection | addressee only |
 | DELETE | /api/connections/{id} | – | 204 | either side; also removes box_shares between the two users, and where they had put those boxes |
-| GET | /api/boxes | – | Vec\<MemoryBox\> | owned + shared with caller (the client lays them out on one tabletop; there is no visiting other users). Each carries `on_lid`: its items on top of the lid, shown even while it is shut |
+| GET | /api/boxes | – | Vec\<MemoryBox\> | owned + shared with caller (the client shows one at a time on its tabletop; there is no visiting other users). Each carries `on_lid`: its items on top of the lid, shown even while it is shut |
 | POST | /api/boxes | CreateBoxRequest | 201 MemoryBox | |
 | GET | /api/boxes/{id} | – | BoxDetail | owner or shared |
 | PATCH | /api/boxes/{id} | UpdateBoxRequest | MemoryBox | owner or editor; send only the fields that changed, so people changing different things keep both |

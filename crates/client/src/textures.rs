@@ -202,6 +202,23 @@ fn surface(
     }
 }
 
+/// Makes the drawn cloth look used: colours faded towards each other, thread by thread
+/// lighter and darker, with worn patches.
+pub fn wear_cloth(size: usize, rgba: &mut [u8]) {
+    for (i, p) in rgba.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i % size, i / size);
+        let (u, v) = (x as f32 / size as f32, y as f32 / size as f32);
+        let grey = 0.4 * p[0] as f32 + 0.45 * p[1] as f32 + 0.15 * p[2] as f32;
+        let worn = fbm(u, v, 5, 5, 4, 95);
+        let thread = 0.5 * hash(x as u32, (y / 6) as u32, 96) + 0.5 * hash((x / 6) as u32, y as u32, 97);
+        let shade = (0.72 + 0.55 * worn) * (0.74 + 0.52 * thread);
+        for c in &mut p[..3] {
+            let faded = *c as f32 + (grey * 1.25 - *c as f32) * 0.28;
+            *c = (faded * shade).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 /// The table cloth's normal map: threads over and under each other, and the embroidery
 /// (whatever is lighter than the ground of the picture `rgba`) standing out from it.
 pub fn cloth_normals(size: usize, rgba: &[u8]) -> Image {
@@ -220,7 +237,7 @@ pub fn cloth_normals(size: usize, rgba: &[u8]) -> Image {
             let over = (a as u32 + b as u32).is_multiple_of(2);
             let weave = if over { round(a) } else { round(b) };
             let folds = fbm(u, v, 3, 3, 3, 90);
-            height.push(0.9 * weave + 9.0 * light[y * size + x] + 9.0 * folds);
+            height.push(0.9 * weave + 9.0 * light[y * size + x] + 34.0 * folds);
         }
     }
     tile_image(size, normals(size, &height, 1.0), false)

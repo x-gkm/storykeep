@@ -12,13 +12,15 @@ use bevy_egui::{
     PrimaryEguiContext, egui,
 };
 
-use storykeep_shared::TrashedBox;
+use storykeep_shared::{BoxRole, TrashedBox};
+use uuid::Uuid;
 
 use crate::api::{Api, ApiReply};
 use crate::editor;
 use crate::lang::{self, Lang, t, tf};
-use crate::panels::{PanelContext, Panels};
-use crate::state::{AppState, Room, Session, Toasts, Undo};
+use crate::panels::{PanelContext, PanelKind, Panels};
+use crate::presence::Presence;
+use crate::state::{AppState, Room, Selection, Session, Toasts, Undo};
 use crate::web;
 
 /// Screen-space drawing order within the primary egui pass.
@@ -34,17 +36,14 @@ pub enum UiSet {
 /// Whether the pointer / keyboard is taken by the UI. 3D input ignores them then.
 ///
 /// Bare paper on a floating card doesn't take the pointer: clicks and drags there work
-/// the camera, and wheel scrolling no scroll area wants zooms it (see [`Self::scroll`]).
+/// the camera.
 #[derive(Resource, Default)]
 pub struct UiPointer {
     /// The pointer is on something interactive (a widget on a card, the menu, toasts).
     pub over_ui: bool,
-    /// The pointer is over a card at all: its wheel events go to the card's egui, and
-    /// reach the camera through [`Self::scroll`] only if nothing there scrolled.
-    pub over_panel: bool,
-    /// Wheel scrolling (egui points, up = positive) over the cards that nothing on
-    /// them used last frame.
-    pub scroll: f32,
+    /// The card the pointer is over, if any: the wheel (and a pinch) zooms it, not the
+    /// scene.
+    pub panel: Option<PanelKind>,
     pub wants_keyboard: bool,
 }
 
@@ -56,6 +55,13 @@ pub struct UiToggles {
     /// My deleted boxes, listed in the menu.
     trash_open: bool,
     trash: Option<Vec<TrashedBox>>,
+}
+
+/// Puts another box on the table: whatever was open is shut.
+fn switch_box(room: &mut Room, selection: &mut Selection, id: Uuid) {
+    selection.selected = None;
+    selection.hovered = None;
+    room.put_on_table(id);
 }
 
 pub struct UiPlugin;
@@ -79,8 +85,15 @@ impl Plugin for UiPlugin {
             .add_systems(Update, hear_trash.run_if(in_state(AppState::Room)))
             .add_systems(
                 EguiPrimaryContextPass,
-                (logo_and_menu, toasts, boot_overlay).in_set(UiSet::Overlay),
+                (
+                    logo_and_menu,
+                    box_switcher.run_if(in_state(AppState::Room)),
+                    toasts,
+                    boot_overlay,
+                )
+                    .in_set(UiSet::Overlay),
             )
+            .add_systems(EguiPrimaryContextPass, vignette.before(UiSet::Background))
             .add_systems(EguiPrimaryContextPass, end_frame.in_set(UiSet::End))
             .add_systems(OnEnter(AppState::Login), |mut t: ResMut<UiToggles>| {
                 *t = UiToggles::default();
@@ -316,13 +329,14 @@ fn end_frame(
         Has<PrimaryEguiContext>,
         Option<&PanelContext>,
     )>,
-    mut panels: ResMut<Panels>,
+    panels: Res<Panels>,
     mut pointer: ResMut<UiPointer>,
 ) {
     // One query for all contexts: `EguiContexts` would conflict with a second one.
     let mut primary = None;
     let mut panel_keyboard = false;
     let mut panel_captures = false;
+    let mut over_panel = None;
     for (entity, mut ctx, is_primary, panel) in &mut contexts {
         let ctx = ctx.get_mut();
         if is_primary {
@@ -335,10 +349,10 @@ fn end_frame(
         if let Some(PanelContext(kind)) = panel
             && hovered_panel.as_ref().is_some_and(|h| h.0 == entity)
         {
+            over_panel = Some(*kind);
             panel_captures = panels.captures_pointer(*kind);
         }
     }
-    let scroll = panels.take_leftover_scroll();
     let Some(ctx) = primary else {
         return;
     };
@@ -347,18 +361,15 @@ fn end_frame(
         ctx.layer_id_at(pos)
             .is_some_and(|l| l.order != egui::Order::Background)
     }) || ctx.egui_is_using_pointer();
-    let over_panel = hovered_panel.is_some();
-    let over_ui = over_screen_ui || (over_panel && panel_captures);
+    let over_ui = over_screen_ui || panel_captures;
     let wants_keyboard = ctx.egui_wants_keyboard_input() || panel_keyboard;
     let next = UiPointer {
         over_ui,
-        over_panel,
-        scroll,
+        panel: over_panel,
         wants_keyboard,
     };
     if pointer.over_ui != next.over_ui
-        || pointer.over_panel != next.over_panel
-        || pointer.scroll != next.scroll
+        || pointer.panel != next.panel
         || pointer.wants_keyboard != next.wants_keyboard
     {
         *pointer = next;
@@ -370,7 +381,9 @@ fn logo_and_menu(
     mut contexts: EguiContexts,
     state: Res<State<AppState>>,
     session: Res<Session>,
-    room: Res<Room>,
+    mut room: ResMut<Room>,
+    mut selection: ResMut<Selection>,
+    presence: Res<Presence>,
     mut toggles: ResMut<UiToggles>,
     api: Res<Api>,
 ) -> Result {
@@ -448,6 +461,14 @@ fn logo_and_menu(
                         )
                         .clicked()
                     };
+                    if !room.boxes.is_empty() {
+                        ui.label(muted(t("My boxes")).small());
+                        if let Some(id) = boxes_ui(ui, &room, &presence, &session) {
+                            switch_box(&mut room, &mut selection, id);
+                            toggles.menu_open = false;
+                        }
+                        ui.separator();
+                    }
                     if item(ui, t("New memory box")) {
                         api.create_box(&editor::new_box_request(&room));
                         toggles.menu_open = false;
@@ -489,6 +510,135 @@ fn logo_and_menu(
                 ui.add(egui::Spinner::new().color(palette::CREAM));
             });
     }
+    Ok(())
+}
+
+/// The boxes to choose from, in the menu; the one on the table is marked. Returns the one
+/// clicked.
+fn boxes_ui(
+    ui: &mut egui::Ui,
+    room: &Room,
+    presence: &Presence,
+    session: &Session,
+) -> Option<Uuid> {
+    let mut chosen = None;
+    egui::ScrollArea::vertical()
+        .id_salt("my-boxes")
+        .max_height(230.0)
+        .show(ui, |ui| {
+            for b in &room.boxes {
+                let on_table = room.is_on_table(b.id);
+                let mut text = egui::text::LayoutJob::default();
+                let part = |text: &mut egui::text::LayoutJob, s: &str, size: f32, color| {
+                    text.append(
+                        s,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(size),
+                            color,
+                            ..default()
+                        },
+                    );
+                };
+                part(&mut text, &b.name, 14.0, palette::INK);
+                let from = (b.role != BoxRole::Owner)
+                    .then(|| tf("from {}", &[&b.owner.display_name]));
+                for more in from.into_iter().chain(presence.line(b.id, session)) {
+                    part(&mut text, &format!("  \u{00b7} {more}"), 11.0, palette::MUTED);
+                }
+                if ui.selectable_label(on_table, text).clicked() {
+                    chosen = Some(b.id);
+                }
+            }
+        });
+    chosen
+}
+
+/// Arrows at the bottom of the screen to leaf through the boxes.
+fn box_switcher(
+    mut contexts: EguiContexts,
+    mut room: ResMut<Room>,
+    mut selection: ResMut<Selection>,
+) -> Result {
+    let (n, Some(at)) = (room.boxes.len(), room.position_on_table()) else {
+        return Ok(());
+    };
+    if n < 2 || selection.selected.is_some() {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?;
+    let mut step = 0;
+    egui::Area::new(egui::Id::new("box-switcher"))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -22.0))
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(palette::PAPER)
+                .stroke(egui::Stroke::new(1.0, palette::PAPER_EDGE))
+                .corner_radius(16)
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut arrow = |text: &str, tip: &'static str| {
+                            let text = egui::RichText::new(text).size(20.0);
+                            ui.add(egui::Button::new(text).frame(false))
+                                .on_hover_text(t(tip))
+                                .clicked()
+                        };
+                        if arrow("\u{2039}", "Previous box") {
+                            step = -1;
+                        }
+                        ui.label(format!("{} / {n}", at + 1));
+                        let next = egui::RichText::new("\u{203a}").size(20.0);
+                        if ui
+                            .add(egui::Button::new(next).frame(false))
+                            .on_hover_text(t("Next box"))
+                            .clicked()
+                        {
+                            step = 1;
+                        }
+                    });
+                });
+        });
+    if step != 0
+        && let Some(id) = room.neighbour(step)
+    {
+        switch_box(&mut room, &mut selection, id);
+    }
+    Ok(())
+}
+
+/// The corners of the room fall into the dark, like in an old photograph.
+fn vignette(mut contexts: EguiContexts) -> Result {
+    const RINGS: u32 = 7;
+    const SPOKES: u32 = 40;
+    let ctx = contexts.ctx_mut()?;
+    let screen = ctx.content_rect();
+    let mut mesh = egui::Mesh::default();
+    for ring in 0..=RINGS {
+        let k = ring as f32 / RINGS as f32;
+        let dark = (k * k * 130.0) as u8;
+        // From an oval well inside the screen to one around its corners.
+        let half = screen.size() * 0.5 * (0.85 + 0.6 * k);
+        for spoke in 0..SPOKES {
+            let (s, c) = (spoke as f32 / SPOKES as f32 * std::f32::consts::TAU).sin_cos();
+            mesh.colored_vertex(
+                screen.center() + egui::vec2(c * half.x, s * half.y),
+                egui::Color32::from_rgba_unmultiplied(6, 3, 2, dark),
+            );
+        }
+    }
+    for ring in 0..RINGS {
+        for spoke in 0..SPOKES {
+            let at = |r: u32, s: u32| r * SPOKES + s % SPOKES;
+            let (a, b) = (at(ring, spoke), at(ring, spoke + 1));
+            let (c, d) = (at(ring + 1, spoke), at(ring + 1, spoke + 1));
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
+        }
+    }
+    ctx.layer_painter(egui::LayerId::background())
+        .add(egui::Shape::mesh(mesh));
     Ok(())
 }
 
@@ -549,7 +699,8 @@ fn toasts(
     let dt = time.delta_secs();
     let mut dismissed = None;
     egui::Area::new(egui::Id::new("toasts"))
-        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -20.0))
+        // Above the arrows (`box_switcher`).
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -66.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             for (i, toast) in toasts.list.iter().enumerate() {
