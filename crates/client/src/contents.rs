@@ -1046,6 +1046,11 @@ pub fn pointer(
     touch.take().map(|t| t.position())
 }
 
+/// Two fingers down: that is for the camera (zoom, turn), whatever is under them.
+pub fn pinching(touches: &bevy::input::touch::Touches) -> bool {
+    touches.iter().nth(1).is_some()
+}
+
 /// Grabbing the item in hand, by its knob corner (turn and resize) or anywhere on it
 /// (move). Worked out from the point under the pointer on the card's face rather than
 /// by picking the small knob, so it is forgiving.
@@ -1062,7 +1067,7 @@ fn grab_selected(
     mut grab: ResMut<Grab>,
     mut control: ResMut<CameraControl>,
 ) {
-    if ui.over_ui || grab.active.is_some() {
+    if ui.over_ui || grab.active.is_some() || pinching(&touches) {
         return;
     }
     let Some(screen) = pointer(&buttons, &touches, &window, true) else {
@@ -1234,7 +1239,7 @@ fn finish_grab(grab: &mut Grab, open: &OpenBox, control: &mut CameraControl, api
     }
 }
 
-/// Lets go once the mouse button / finger is released.
+/// Lets go once the mouse button / finger is released, or a second finger comes down.
 fn release_grab(
     buttons: Res<ButtonInput<MouseButton>>,
     touches: Res<bevy::input::touch::Touches>,
@@ -1243,10 +1248,8 @@ fn release_grab(
     mut control: ResMut<CameraControl>,
     api: Res<Api>,
 ) {
-    if grab.active.is_some()
-        && !buttons.pressed(MouseButton::Left)
-        && touches.iter().next().is_none()
-    {
+    let held = buttons.pressed(MouseButton::Left) || touches.iter().next().is_some();
+    if grab.active.is_some() && (!held || pinching(&touches)) {
         finish_grab(&mut grab, &open, &mut control, &api);
     }
 }

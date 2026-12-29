@@ -331,8 +331,8 @@ impl CardsBeside<'_, '_> {
     }
 
     /// How far (world units along the screen's x) the card at `placement` has to move
-    /// out towards `side` so it doesn't cover box `box_id` on screen: the whole box,
-    /// its open lid and the notes and photos in and on it.
+    /// out towards `side` so it doesn't cover box `box_id` on screen (the whole box, its
+    /// open lid and the notes and photos in and on it), as far as the screen has room.
     fn clearance(
         &self,
         placement: &PanelPlacement,
@@ -385,10 +385,15 @@ impl CardsBeside<'_, '_> {
         if boxed.intersect(card).is_empty() {
             return Some(0.0);
         }
+        // Not off the screen, though: close up, a card would be cut off or gone. It covers
+        // the edge of the box instead.
+        let width = camera.logical_viewport_size()?.x;
         let dx = if side > 0.0 {
-            boxed.max.x - card.min.x
+            let room = (width - GAP - card.max.x).max(0.0);
+            (boxed.max.x - card.min.x).min(room)
         } else {
-            boxed.min.x - card.max.x
+            let room = (card.min.x - GAP).max(0.0);
+            (boxed.min.x - card.max.x).max(-room)
         };
         let anchor = screen(placement.position)?;
         let per_unit = screen(placement.position + *eye.right())?.x - anchor.x;

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
-use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::picking::events::{PointerClick, PointerOut, PointerOver, PointerPress};
 use bevy::picking::pointer::PointerButton;
 use bevy::prelude::*;
@@ -14,7 +14,9 @@ use storykeep_shared::{Appearance, BoxDims, BoxPlacement, BoxRole, BoxStyle, Mem
 use uuid::Uuid;
 
 use crate::api::Api;
-use crate::camera::{CameraControl, CameraInput, FocusCamera, OrbitCamera, PAN_LIMIT};
+use crate::camera::{
+    CameraControl, CameraInput, FocusCamera, OrbitCamera, PAN_LIMIT, wheel_lines,
+};
 use crate::contents::{self, ItemFocus, LidDown, ShutLid};
 use crate::editor::{beside_box, box_card_placement};
 use crate::footprint::{self, Footprint};
@@ -350,8 +352,10 @@ fn drag_box(
     let Some(d) = drag.0.as_mut() else {
         return;
     };
-    let Some(screen) = contents::pointer(&buttons, &touches, &window, false) else {
-        // Let go.
+    let held = contents::pointer(&buttons, &touches, &window, false)
+        .filter(|_| !contents::pinching(&touches));
+    let Some(screen) = held else {
+        // Let go (or a second finger came down: a pinch that began on the box).
         control.grabbed = false;
         if d.moved
             && let Some(b) = room.get(d.id)
@@ -388,10 +392,7 @@ fn drag_box(
         spot.x = at.x;
         spot.z = at.y;
     }
-    let lines = match scroll.unit {
-        MouseScrollUnit::Line => scroll.delta.y,
-        MouseScrollUnit::Pixel => scroll.delta.y / 60.0,
-    };
+    let lines = wheel_lines(&scroll, &window);
     if lines != 0.0 {
         // A notch turns it by 15°.
         spot.rotation = wrap_angle(spot.rotation + lines.clamp(-3.0, 3.0) * PI / 12.0);

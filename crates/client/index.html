@@ -52,6 +52,31 @@
     <canvas id="storykeep" data-loading tabindex="0" oncontextmenu="return false"></canvas>
     <div id="loading">opening storykeep&hellip;</div>
     <script>
+      // Zooming is for the scene, not the page. Ctrl + wheel, which is also how browsers
+      // report a trackpad pinch, would scale the whole page; Safari has gesture events.
+      (function () {
+        const canvas = document.getElementById("storykeep");
+        let ctrl = false;
+        const key = (e) => { ctrl = e.ctrlKey; };
+        window.addEventListener("keydown", key, true);
+        window.addEventListener("keyup", key, true);
+        window.addEventListener("blur", () => { ctrl = false; });
+        window.addEventListener("wheel", (e) => {
+          e.preventDefault();
+          // A pinch (no Ctrl key down) comes in much smaller steps than a wheel: pass it
+          // on enlarged, so that the scene grows as much as the fingers spread.
+          if (e.isTrusted && e.ctrlKey && !ctrl && e.deltaMode === 0) {
+            e.stopImmediatePropagation();
+            canvas.dispatchEvent(new WheelEvent("wheel", {
+              deltaY: e.deltaY * 6, clientX: e.clientX, clientY: e.clientY,
+              bubbles: true, cancelable: true,
+            }));
+          }
+        }, { capture: true, passive: false });
+        for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
+          document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
+        }
+      })();
       // Hide the loading hint once Bevy has sized the canvas (it sets width/height).
       (function () {
         const canvas = document.getElementById("storykeep");
