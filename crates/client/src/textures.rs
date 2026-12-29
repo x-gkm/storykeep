@@ -1,5 +1,5 @@
 //! Surface textures, generated at startup (no files to download): wood and metal for the
-//! boxes, felt for their insides, woven cloth for the table. Each is a seamless tile
+//! boxes, quilted velvet for their insides, woven cloth for the table. Each is a seamless tile
 //! with a colour that multiplies the material's own, a normal map worked out from a
 //! height, and a roughness.
 
@@ -61,7 +61,7 @@ impl FromWorld for Surfaces {
         Self {
             wood: surface(&mut images, SIZE, 1.6, wood),
             metal: surface(&mut images, SIZE, 0.5, metal),
-            felt: surface(&mut images, SIZE / 2, 1.0, felt),
+            felt: surface(&mut images, SIZE, 1.0, felt),
         }
     }
 }
@@ -166,14 +166,24 @@ fn metal(u: f32, v: f32) -> Texel {
     }
 }
 
-/// Short, dense nap.
+/// Velvet quilted in diamonds, with a button where the seams cross.
 fn felt(u: f32, v: f32) -> Texel {
-    let nap = 0.6 * noise(u, v, 128, 128, 80) + 0.4 * noise(u, v, 90, 40, 81);
-    let brushed = fbm(u, v, 3, 3, 3, 82);
+    /// Diamonds across a tile.
+    const N: f32 = 6.0;
+    let nap = 0.6 * noise(u, v, 160, 160, 80) + 0.4 * noise(u, v, 120, 60, 81);
+    let brushed = fbm(u, v, 4, 4, 3, 82);
+    // Distance to the two sets of slanting seams, 0 on one ..= 1 in the middle.
+    let seam = |t: f32| 1.0 - ((t.rem_euclid(1.0) - 0.5).abs() * 2.0);
+    let (a, b) = (seam((u + v) * N), seam((u - v) * N));
+    let puff = (a * std::f32::consts::FRAC_PI_2).sin() * (b * std::f32::consts::FRAC_PI_2).sin();
+    let crease = (1.0 - a.min(b) * 9.0).max(0.0);
+    let button = (1.0 - a.hypot(b) / 0.17).max(0.0).min(0.4) / 0.4;
+    let shade = (0.6 + 0.16 * nap + 0.2 * brushed) * (0.72 + 0.34 * puff) * (1.0 - 0.5 * crease)
+        + 0.3 * button;
     Texel {
-        color: Vec3::splat(0.68 + 0.18 * nap + 0.24 * (brushed - 0.3).max(0.0)),
-        height: 1.4 * nap,
-        roughness: 1.0,
+        color: Vec3::splat(shade.min(1.0)),
+        height: 0.8 * nap + 11.0 * puff + 4.0 * button,
+        roughness: 1.0 - 0.4 * button,
     }
 }
 

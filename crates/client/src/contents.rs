@@ -17,6 +17,8 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use storykeep_shared::{BoxDims, BoxItem, ItemContent, ItemSurface, ItemTransform, MemoryBox};
 use uuid::Uuid;
 
+use crate::lang::tf;
+use crate::map;
 use crate::api::Api;
 use crate::boxes::{BoxBody, BoxEntities, BoxRoot, approach};
 use crate::camera::{CameraControl, CameraInput, OrbitCamera};
@@ -372,13 +374,27 @@ fn sync_cards(
         let area = interior(b.style);
         for item in items {
             let (face, key) = match &item.content {
+                ItemContent::Place { lat, lon, .. } => {
+                    let id = map::place_key(*lat, *lon);
+                    ImageCache::load_with(&mut images, id, || api.load_map(id, *lat, *lon));
+                    let ready = images.ready(id);
+                    let texture = ready.map(|r| r.bevy.clone());
+                    let key = hash_of((id, texture.is_some(), area.x.to_bits()));
+                    let aspect = 4.0 / 3.0;
+                    (Look::Photo { texture, aspect }, key)
+                }
                 ItemContent::Note { title, body } => {
-                    let key = hash_of((title, body, area.x.to_bits()));
+                    let opens = item
+                        .seal
+                        .filter(|s| s.is_shut())
+                        .map(|s| tf("Opens on {}", &[&web::local_text(s.opens_at)]));
+                    let key = hash_of((title, body, &opens, area.x.to_bits()));
                     let texture = note_texture(
                         item.id,
-                        hash_of((title, body)),
+                        hash_of((title, body, &opens)),
                         title,
                         body,
+                        opens.as_deref(),
                         &mut notes,
                         &mut image_assets,
                         &mut toasts,
@@ -468,6 +484,8 @@ fn note_texture(
     key: u64,
     title: &str,
     body: &str,
+    // A sealed letter: what its envelope says about when.
+    opens: Option<&str>,
     notes: &mut NoteTextures,
     images: &mut Assets<Image>,
     toasts: &mut Toasts,
@@ -477,7 +495,11 @@ fn note_texture(
     {
         return Some(handle.clone());
     }
-    match web::render_note(title, body) {
+    let drawn = match opens {
+        Some(opens) => web::render_envelope(title, opens),
+        None => web::render_note(title, body),
+    };
+    match drawn {
         Ok(rgba) => {
             let (w, h) = web::NOTE_TEXTURE;
             let handle = images.add(Image::new(

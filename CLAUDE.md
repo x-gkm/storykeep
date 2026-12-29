@@ -43,6 +43,11 @@ contributor, editor; table in `docs/api.md`). **Ask `BoxRole::can_add` / `can_ed
   `sess.client` so the change isn't echoed back to the tab that made it). See `docs/api.md`.
 - Deleting is soft (`deleted_at`, 30 days): new queries on `memory_boxes` / `box_items` must
   skip deleted rows.
+- Time capsules (boxes) and sealed letters (notes) share `Seal`: anything that returns or changes
+  a box's items must go through `boxes::role_inside`, and nothing may leak a sealed body.
+- Places (`ItemContent::Place`): maps are OpenStreetMap tiles and Nominatim searches fetched by
+  the browser (`map.rs`; keep the attribution, and keep searches to a button press).
+- `Utc::now` panics in the browser: use `web::now`.
 - Every text in the client goes through `lang::t` / `lang::tf` and needs a line in
   `lang::TURKISH` (`cargo test -p storykeep-client` finds missing ones).
 - Surfaces (wood, tin, felt, cloth weave) are generated in `crates/client/src/textures.rs`; a box that

@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::api::{Api, ApiReply};
 use crate::boxes::{BoxEntities, BoxLayout, approach, box_view, dims_of};
+use crate::capsule::{self, CapsuleTab};
 use crate::camera::{OrbitCamera, apply_camera};
 use crate::items::{self, ItemsUi};
 use crate::lang::{t, tf};
@@ -69,6 +70,7 @@ enum Tab {
     Add,
     Customize,
     Sharing,
+    Capsule,
 }
 
 #[derive(Resource)]
@@ -92,6 +94,7 @@ impl Plugin for EditorPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PendingSaves>()
             .init_resource::<EditorUi>()
+            .init_resource::<CapsuleTab>()
             .add_systems(OnEnter(AppState::Login), |mut p: ResMut<PendingSaves>| {
                 *p = PendingSaves::default();
             })
@@ -477,6 +480,7 @@ fn box_card(
     api: Res<Api>,
     session: Res<Session>,
     presence: Res<crate::presence::Presence>,
+    mut capsule_tab: ResMut<CapsuleTab>,
     time: Res<Time>,
 ) {
     if !panels.is_shown(PanelKind::Box) {
@@ -495,7 +499,7 @@ fn box_card(
     let allowed = match editor.tab {
         Tab::Add => true,
         Tab::Customize => original.role.can_edit(),
-        Tab::Sharing => is_owner,
+        Tab::Sharing | Tab::Capsule => is_owner,
     };
     if !allowed {
         editor.tab = Tab::Add;
@@ -560,12 +564,21 @@ fn box_card(
                 ui.selectable_value(&mut e.tab, Tab::Customize, t("Customize"));
                 if is_owner {
                     ui.selectable_value(&mut e.tab, Tab::Sharing, t("Share"));
+                    if !original.is_sealed() {
+                        ui.selectable_value(&mut e.tab, Tab::Capsule, t("Capsule"));
+                    }
                 }
             });
         }
         ui.separator();
         // Only the long Customize tab scrolls; the rest of the card always fits.
         match editor.tab {
+            Tab::Add | Tab::Capsule if original.is_sealed() => {
+                if let Some(seal) = &original.seal {
+                    capsule::sealed_box_ui(ui, &original, seal, &api);
+                }
+            }
+            Tab::Capsule => capsule::tab_ui(ui, &original, &mut capsule_tab, &api),
             Tab::Add => items::add_ui(ui, &original, &open, &mut items_ui),
             Tab::Customize => panels::scroll_area(ui, "customize", 340.0, |ui| {
                 customize_ui(ui, &mut draft, &mut editor, &api)

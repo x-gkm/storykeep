@@ -122,7 +122,7 @@ fn on_model_ready(
     let Ok(mut model) = models.get_mut(ev.entity) else {
         return;
     };
-    // Wood or metal on the outside, felt in a darker shade of it inside.
+    // Wood or metal on the outside, quilted velvet in a darker shade of it inside.
     if let Some(mut body) = assets.get_mut(&model.body) {
         let surface = surfaces.of(&body).clone();
         surface.put_on(&mut body);
@@ -222,11 +222,11 @@ pub fn interior(style: BoxStyle) -> Vec2 {
     (Vec2::new(d.width, d.depth) - 2.0 * BoxDims::WALL) * 0.94
 }
 
-/// The inside of a box: felt in a darker shade of its colour.
+/// The inside of a box: quilted velvet in a darker shade of its colour.
 fn lining_of(body: &StandardMaterial, surfaces: &Surfaces) -> StandardMaterial {
     let c = body.base_color.to_srgba();
     let mut lining = StandardMaterial {
-        base_color: Color::srgba(c.red * 0.62, c.green * 0.6, c.blue * 0.58, c.alpha),
+        base_color: Color::srgba(c.red * 0.78, c.green * 0.74, c.blue * 0.7, c.alpha),
         perceptual_roughness: 1.0,
         metallic: 0.0,
         reflectance: 0.2,

@@ -55,6 +55,8 @@ pub struct UiToggles {
     /// My deleted boxes, listed in the menu.
     trash_open: bool,
     trash: Option<Vec<TrashedBox>>,
+    /// The list of my boxes in the menu is folded away.
+    boxes_folded: bool,
 }
 
 /// Puts another box on the table: whatever was open is shut.
@@ -462,8 +464,12 @@ fn logo_and_menu(
                         .clicked()
                     };
                     if !room.boxes.is_empty() {
-                        ui.label(muted(t("My boxes")).small());
-                        if let Some(id) = boxes_ui(ui, &room, &presence, &session) {
+                        if fold_row(ui, t("My boxes"), !toggles.boxes_folded) {
+                            toggles.boxes_folded = !toggles.boxes_folded;
+                        }
+                        if !toggles.boxes_folded
+                            && let Some(id) = boxes_ui(ui, &room, &presence, &session)
+                        {
                             switch_box(&mut room, &mut selection, id);
                             toggles.menu_open = false;
                         }
@@ -511,6 +517,34 @@ fn logo_and_menu(
             });
     }
     Ok(())
+}
+
+/// A heading of the menu with an arrow that folds what is under it. True if clicked.
+fn fold_row(ui: &mut egui::Ui, text: &str, unfolded: bool) -> bool {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(170.0, 26.0), egui::Sense::click());
+    let color = if r.hovered() {
+        palette::ACCENT
+    } else {
+        palette::INK
+    };
+    let c = egui::pos2(rect.left() + 5.0, rect.center().y);
+    let arrow = if unfolded {
+        [(-4.0, -2.0), (0.0, 2.5), (4.0, -2.0)]
+    } else {
+        [(-2.0, -4.0), (2.5, 0.0), (-2.0, 4.0)]
+    };
+    ui.painter().line(
+        arrow.map(|(x, y)| c + egui::vec2(x, y)).to_vec(),
+        egui::Stroke::new(1.5, color),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(14.0),
+        color,
+    );
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// The boxes to choose from, in the menu; the one on the table is marked. Returns the one
@@ -617,7 +651,7 @@ fn vignette(mut contexts: EguiContexts) -> Result {
     let mut mesh = egui::Mesh::default();
     for ring in 0..=RINGS {
         let k = ring as f32 / RINGS as f32;
-        let dark = (k * k * 130.0) as u8;
+        let dark = (k * k * 105.0) as u8;
         // From an oval well inside the screen to one around its corners.
         let half = screen.size() * 0.5 * (0.85 + 0.6 * k);
         for spoke in 0..SPOKES {

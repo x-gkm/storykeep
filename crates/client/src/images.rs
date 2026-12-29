@@ -45,6 +45,15 @@ impl ImageCache {
         cache.0.get(&info.id).unwrap_or(&ImageState::Loading)
     }
 
+    /// Has `start` fetch picture `id` (reported as [`ApiReply::ImageLoaded`]) if it isn't
+    /// here or on its way.
+    pub fn load_with(cache: &mut ResMut<ImageCache>, id: Uuid, start: impl FnOnce()) {
+        if !cache.0.contains_key(&id) {
+            start();
+            cache.0.insert(id, ImageState::Loading);
+        }
+    }
+
     pub fn ready(&self, id: Uuid) -> Option<&ReadyImage> {
         match self.0.get(&id) {
             Some(ImageState::Ready(r)) => Some(r),

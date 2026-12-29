@@ -228,6 +228,253 @@ pub async fn decode_image(blob: Blob) -> Result<DecodedImage, HttpFailure> {
     result
 }
 
+/// Gets something from another site: without cookies or headers of ours.
+pub async fn fetch_elsewhere(url: &str) -> Result<Response, HttpFailure> {
+    let window = web_sys::window().ok_or_else(|| HttpFailure::network("no window"))?;
+    let init = RequestInit::new();
+    init.set_credentials(RequestCredentials::Omit);
+    let response: Response = JsFuture::from(window.fetch_with_str_and_init(url, &init))
+        .await
+        .map_err(|e| js_err("network error", e))?
+        .dyn_into()
+        .map_err(|e| js_err("network error", e))?;
+    if response.ok() {
+        Ok(response)
+    } else {
+        Err(HttpFailure {
+            status: response.status(),
+            message: format!("HTTP {}", response.status()),
+        })
+    }
+}
+
+async fn bitmap_from(url: &str) -> Result<ImageBitmap, HttpFailure> {
+    let blob = response_blob(&fetch_elsewhere(url).await?).await?;
+    let window = web_sys::window().ok_or_else(|| HttpFailure::network("no window"))?;
+    let promise = window
+        .create_image_bitmap_with_blob(&blob)
+        .map_err(|e| js_err("decode image", e))?;
+    JsFuture::from(promise)
+        .await
+        .map_err(|e| js_err("decode image", e))?
+        .dyn_into()
+        .map_err(|e| js_err("decode image", e))
+}
+
+/// The map around a place, with a pin on it: the picture on its card.
+pub async fn render_map(lat: f64, lon: f64) -> Result<DecodedImage, HttpFailure> {
+    use crate::map::{ATTRIBUTION, CARD_ZOOM, TILE, project, tile_url};
+    let (w, h) = (640_u32, 480_u32);
+    let failed = |e: String| HttpFailure::network(e);
+    let ctx = canvas_2d(w, h).map_err(failed)?;
+    let n = 1_i64 << CARD_ZOOM;
+    let [x, y] = project(lat, lon).map(|v| v * n as f64 * TILE);
+    let (left, top) = (x - w as f64 / 2.0, y - h as f64 / 2.0);
+    let range = |from: f64, size: u32| {
+        (from / TILE).floor() as i64..=((from + size as f64) / TILE).floor() as i64
+    };
+    for ty in range(top, h) {
+        if !(0..n).contains(&ty) {
+            continue;
+        }
+        for tx in range(left, w) {
+            let tile = bitmap_from(&tile_url(CARD_ZOOM, tx.rem_euclid(n), ty)).await?;
+            ctx.draw_image_with_image_bitmap(
+                &tile,
+                tx as f64 * TILE - left,
+                ty as f64 * TILE - top,
+            )
+            .map_err(|e| js_err("map", e))?;
+            tile.close();
+        }
+    }
+    // Printed, not on a screen: a little yellowed.
+    ctx.set_fill_style_str("rgba(190,150,90,0.14)");
+    ctx.fill_rect(0.0, 0.0, w as f64, h as f64);
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    ctx.set_fill_style_str("#8c261a");
+    ctx.begin_path();
+    ctx.move_to(cx - 17.0, cy - 40.0);
+    ctx.line_to(cx + 17.0, cy - 40.0);
+    ctx.line_to(cx, cy);
+    ctx.fill();
+    for (r, color) in [(21.0, "#8c261a"), (8.0, "#f6efe2")] {
+        ctx.set_fill_style_str(color);
+        ctx.begin_path();
+        ctx.arc(cx, cy - 50.0, r, 0.0, std::f64::consts::TAU)
+            .map_err(|e| js_err("map", e))?;
+        ctx.fill();
+    }
+    ctx.set_font("13px sans-serif");
+    ctx.set_fill_style_str("rgba(255,255,255,0.75)");
+    ctx.fill_rect(w as f64 - 118.0, h as f64 - 20.0, 118.0, 20.0);
+    ctx.set_fill_style_str("#333");
+    ctx.fill_text(ATTRIBUTION, w as f64 - 112.0, h as f64 - 6.0)
+        .map_err(|e| js_err("map", e))?;
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        rgba: pixels(&ctx, w, h).map_err(failed)?,
+    })
+}
+
+/// Asks the browser where we are (it asks the user first).
+pub fn locate(on_answer: impl FnOnce(Result<(f64, f64), String>) + 'static) {
+    use js_sys::{Function, Reflect};
+    let get = |o: &JsValue, key: &str| Reflect::get(o, &key.into()).unwrap_or_default();
+    let geolocation = web_sys::window()
+        .map(|w| get(&w.navigator(), "geolocation"))
+        .unwrap_or_default();
+    let Ok(ask) = get(&geolocation, "getCurrentPosition").dyn_into::<Function>() else {
+        on_answer(Err("no geolocation".into()));
+        return;
+    };
+    // Exactly one of the two is called.
+    let answer = std::rc::Rc::new(std::cell::Cell::new(Some(on_answer)));
+    let failed = answer.clone();
+    let ok = Closure::once_into_js(move |p: JsValue| {
+        let coords = get(&p, "coords");
+        let n = |key: &str| get(&coords, key).as_f64();
+        if let Some(answer) = answer.take() {
+            answer(n("latitude").zip(n("longitude")).ok_or("no position".into()));
+        }
+    });
+    let err = Closure::once_into_js(move |e: JsValue| {
+        if let Some(answer) = failed.take() {
+            answer(Err(get(&e, "message").as_string().unwrap_or_default()));
+        }
+    });
+    let options = js_sys::Object::new();
+    let _ = Reflect::set(&options, &"timeout".into(), &15_000.into());
+    let _ = ask.call3(&geolocation, &ok, &err, &options);
+}
+
+/// Opens another site in a new tab.
+pub fn open_elsewhere(url: &str) {
+    if let Some(window) = web_sys::window() {
+        let _ = window.open_with_url_and_target_and_features(url, "_blank", "noopener");
+    }
+}
+
+/// The time now. (`Utc::now` has no clock to read in the browser.)
+pub fn now() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_millis(js_sys::Date::now() as i64).unwrap_or_default()
+}
+
+/// A moment by the clock on the wall here.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LocalTime {
+    pub year: u32,
+    /// 1..=12.
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+impl LocalTime {
+    pub fn of(at: chrono::DateTime<chrono::Utc>) -> Self {
+        let d = js_sys::Date::new(&(at.timestamp_millis() as f64).into());
+        Self {
+            year: d.get_full_year(),
+            month: d.get_month() + 1,
+            day: d.get_date(),
+            hour: d.get_hours(),
+            minute: d.get_minutes(),
+        }
+    }
+
+    /// `None` if there is no such day (31 February).
+    pub fn to_utc(self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let d = js_sys::Date::new_with_year_month_day_hr_min(
+            self.year,
+            self.month as i32 - 1,
+            self.day as i32,
+            self.hour as i32,
+            self.minute as i32,
+        );
+        let at = chrono::DateTime::from_timestamp_millis(d.get_time() as i64)?;
+        (d.get_date() == self.day).then_some(at)
+    }
+}
+
+/// Date and time by the clock here.
+pub fn local_text(at: chrono::DateTime<chrono::Utc>) -> String {
+    let l = LocalTime::of(at);
+    match crate::lang::get() {
+        crate::lang::Lang::Tr => format!(
+            "{:02}.{:02}.{} {:02}:{:02}",
+            l.day, l.month, l.year, l.hour, l.minute
+        ),
+        crate::lang::Lang::En => format!(
+            "{}-{:02}-{:02} {:02}:{:02}",
+            l.year, l.month, l.day, l.hour, l.minute
+        ),
+    }
+}
+
+/// Draws a sealed letter ([`NOTE_TEXTURE`] sized): an envelope with `title` written on it,
+/// when it may be opened, and a wax seal.
+pub fn render_envelope(title: &str, opens: &str) -> Result<Vec<u8>, String> {
+    let (w, h) = NOTE_TEXTURE;
+    let err = |e: JsValue| js_err("letter", e).message;
+    let ctx = canvas_2d(w, h)?;
+    let (wf, hf) = (w as f64, h as f64);
+    ctx.set_fill_style_str("#ead9b8");
+    ctx.fill_rect(0.0, 0.0, wf, hf);
+    for i in 0..900u32 {
+        let at = |k: u32| hash01(i * 4 + k + 9000);
+        ctx.set_fill_style_str(if at(3) < 0.5 {
+            "rgba(120,85,40,0.09)"
+        } else {
+            "rgba(255,250,235,0.22)"
+        });
+        ctx.fill_rect(at(0) * wf, at(1) * hf, 2.0 + at(2) * 9.0, 1.5);
+    }
+    // The flap, casting a little shade.
+    let (mx, tip) = (wf / 2.0, hf * 0.56);
+    for (dy, color) in [(7.0, "rgba(70,45,15,0.25)"), (0.0, "#e2cda4")] {
+        ctx.set_fill_style_str(color);
+        ctx.begin_path();
+        ctx.move_to(0.0, 0.0);
+        ctx.line_to(wf, 0.0);
+        ctx.line_to(mx, tip + dy);
+        ctx.fill();
+    }
+    ctx.set_stroke_style_str("rgba(110,75,30,0.4)");
+    ctx.set_line_width(2.0);
+    ctx.begin_path();
+    ctx.move_to(0.0, hf);
+    ctx.line_to(mx - 60.0, tip - 10.0);
+    ctx.move_to(wf, hf);
+    ctx.line_to(mx + 60.0, tip - 10.0);
+    ctx.stroke();
+    // Wax, not quite round.
+    let r = 58.0;
+    for (grow, color) in [(8.0, "rgba(50,10,5,0.35)"), (0.0, "#8f1d16"), (-16.0, "#a92a20")] {
+        ctx.set_fill_style_str(color);
+        ctx.begin_path();
+        for i in 0..48 {
+            let a = i as f64 / 48.0 * std::f64::consts::TAU;
+            let wobble = r + grow + 5.0 * (a * 5.0).sin() + 3.0 * (a * 9.0 + 1.0).cos();
+            ctx.line_to(mx + wobble * a.cos(), tip + wobble * a.sin());
+        }
+        ctx.fill();
+    }
+    ctx.set_text_align("center");
+    ctx.set_fill_style_str("#6d120d");
+    ctx.set_font("bold 54px Georgia, serif");
+    ctx.fill_text("S", mx, tip + 18.0).map_err(err)?;
+    ctx.set_fill_style_str("#3a2c25");
+    ctx.set_font("bold 46px Georgia, 'Times New Roman', serif");
+    if let Some(line) = wrap(&ctx, title.trim(), wf - 80.0, 1).first() {
+        ctx.fill_text(line, mx, hf - 78.0).map_err(err)?;
+    }
+    ctx.set_font("30px Georgia, 'Times New Roman', serif");
+    ctx.fill_text(opens, mx, hf - 32.0).map_err(err)?;
+    pixels(&ctx, w, h)
+}
+
 /// Size of the texture a note is drawn on (4:3, like an index card).
 pub const NOTE_TEXTURE: (u32, u32) = (768, 576);
 /// Notes are laid out on a 512 × 384 card, drawn at this scale.

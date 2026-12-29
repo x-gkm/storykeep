@@ -50,6 +50,9 @@ a minute. Counted in the server's memory (`crates/server/src/limit.rs`).
 | PATCH | /api/boxes/{id}/items/{item_id} | UpdateItemRequest | BoxItem | the author (unless a viewer now), box owner or editor. With `base_updated_at` (the version that was edited): 409 if somebody changed the item since. Moving an item doesn't count as a change |
 | PUT | /api/boxes/{id}/items/{item_id}/transform | ItemTransform | BoxItem | owner, editor or contributor: moves the item; `surface` picks the floor, a wall, the underside or the top of the lid (absent = floor) |
 | DELETE | /api/boxes/{id}/items/{item_id} | – | 204 | the author (unless a viewer now), box owner or editor |
+| POST | /api/boxes/{id}/seal | SealRequest | MemoryBox | owner only, once ever: makes the box a time capsule (see Seals) |
+| POST | /api/boxes/{id}/open | – | MemoryBox | owner, editor or contributor: opens a capsule whose time has come; 403 before |
+| POST | /api/boxes/{id}/items/{item_id}/open | – | BoxItem | owner, editor or contributor: opens a sealed letter whose time has come; 403 before |
 | GET | /api/boxes/{id}/trash | – | Vec\<TrashedItem\> | the deleted items of the box the caller may put back (those they may delete), last deleted first |
 | POST | /api/boxes/{id}/items/{item_id}/restore | – | BoxItem | whoever may delete the item |
 | PUT, DELETE | /api/boxes/{id}/items/{item_id}/heart | – | BoxItem | any member: gives the item the caller's heart / takes it back |
@@ -63,6 +66,15 @@ a minute. Counted in the server's memory (`crates/server/src/limit.rs`).
 | GET | /api/health | – | 200 "ok" | *public* |
 | POST | /api/events/ticket | – | EventTicket | a one-time ticket for the event socket, good for 30 s |
 | GET | /api/events/socket?ticket=… | – | WebSocket | live updates, see below. The ticket is the auth (no cookie needed); 401 if unknown, used or expired |
+
+## Seals
+
+A box can be sealed as a time capsule and a note as a letter (`opens_at` when creating it).
+Until it is opened the server gives the contents to nobody, owner and author included: a capsule's
+detail lists only what lies on its lid and every route about its items answers 409, its pictures
+404; a letter's `body` comes empty. It opens only when somebody opens it at or after `opens_at`
+(by the server's clock), and can't be sealed again. The database checks that too
+(`memory_boxes_seal_check`). The text is not encrypted: whoever runs the database can read it.
 
 ## Deleted things
 

@@ -5,11 +5,14 @@ use bevy::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use storykeep_shared::{
        BoxDetail, BoxItem, BoxPlacement, BoxPresence, BoxRole, CommentRequest, PresenceRequest,
-    TrashedBox, TrashedItem, ConnectRequest, Connection, CreateBoxRequest,
+    SealRequest, TrashedBox, TrashedItem, ConnectRequest, Connection, CreateBoxRequest,
     CreateItemRequest, ImageInfo, ItemTransform, LoginRequest, Me, MemoryBox, PublicUser,
     RegisterRequest, ServerEvent, ShareRequest, UpdateBoxRequest, UpdateItemRequest,
 };
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
+
+use crate::map::Found;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::web::{self, Body, DecodedImage, HttpFailure};
@@ -92,6 +95,14 @@ pub enum ApiReply {
     /// My deleted boxes.
     Trash(ApiResult<Vec<TrashedBox>>),
     BoxRestored(ApiResult<MemoryBox>),
+    /// A box was sealed as a time capsule, or opened.
+    BoxSealed {
+        id: Uuid,
+        result: ApiResult<MemoryBox>,
+    },
+    /// Places found by name (see `map`), and where I am.
+    PlacesFound(Result<Vec<Found>, String>),
+    Located(Result<(f64, f64), String>),
     /// Who has which of my boxes open.
     Presence(ApiResult<Vec<BoxPresence>>),
 
@@ -461,6 +472,117 @@ impl Api {
             Auth::Required,
             ApiReply::BoxRestored,
         );
+    }
+
+    // --- time capsules, letters ---------------------------------------------------------
+
+    pub fn seal_box(&self, id: Uuid, opens_at: DateTime<Utc>) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{id}/seal"),
+            json(&SealRequest { opens_at }),
+            Auth::Required,
+            move |result| ApiReply::BoxSealed { id, result },
+        );
+    }
+
+    pub fn open_capsule(&self, id: Uuid) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{id}/open"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::BoxSealed { id, result },
+        );
+    }
+
+    pub fn open_letter(&self, box_id: Uuid, item_id: Uuid) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{box_id}/items/{item_id}/open"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::ItemPlaced { box_id, result },
+        );
+    }
+
+    // --- maps ---------------------------------------------------------------------------
+
+    /// Fetches a picture from another site into the image cache.
+    pub fn load_picture(&self, key: Uuid, url: String) {
+        let tx = self.tx.clone();
+        spawn_local(async move {
+            let result = async {
+                let response = web::fetch_elsewhere(&url).await?;
+                web::decode_image(web::response_blob(&response).await?).await
+            }
+            .await;
+            let _ = tx
+                .send(ApiReply::ImageLoaded {
+                    image_id: key,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    /// Draws the map picture of a place into the image cache.
+    pub fn load_map(&self, key: Uuid, lat: f64, lon: f64) {
+        let tx = self.tx.clone();
+        spawn_local(async move {
+            let result = web::render_map(lat, lon).await;
+            let _ = tx
+                .send(ApiReply::ImageLoaded {
+                    image_id: key,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn search_place(&self, query: String) {
+        #[derive(serde::Deserialize)]
+        struct Hit {
+            display_name: String,
+            lat: String,
+            lon: String,
+        }
+        let tx = self.tx.clone();
+        spawn_local(async move {
+            let result = async {
+                let url = format!(
+                    "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=4&accept-language={}&q={}",
+                    crate::lang::get().code(),
+                    js_sys::encode_uri_component(&query)
+                );
+                let response = web::fetch_elsewhere(&url).await?;
+                let text = web::response_text(&response).await?;
+                let hits: Vec<Hit> = serde_json::from_str(&text)
+                    .map_err(|e| HttpFailure::network(e.to_string()))?;
+                Ok::<_, HttpFailure>(hits)
+            }
+            .await
+            .map(|hits| {
+                hits.into_iter()
+                    .filter_map(|h| {
+                        Some(Found {
+                            name: h.display_name,
+                            lat: h.lat.parse().ok()?,
+                            lon: h.lon.parse().ok()?,
+                        })
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(ApiReply::PlacesFound(result)).await;
+        });
+    }
+
+    pub fn locate(&self) {
+        let tx = self.tx.clone();
+        web::locate(move |result| {
+            let _ = tx.try_send(ApiReply::Located(result));
+        });
     }
 
     // --- presence ---------------------------------------------------------------------

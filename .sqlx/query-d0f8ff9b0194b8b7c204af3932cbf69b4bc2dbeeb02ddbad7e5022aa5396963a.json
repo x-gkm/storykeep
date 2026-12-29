@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT i.id, i.box_id, i.author_id, u.display_name AS author_display_name,\n                  i.kind, i.title, i.body, i.caption, i.image_id,\n                  im.content_type AS \"image_content_type?\", im.size_bytes AS \"image_size_bytes?\",\n                  im.width AS \"image_width?\", im.height AS \"image_height?\",\n                  i.transform AS \"transform: Json<ItemTransform>\",\n                  (SELECT jsonb_agg(jsonb_build_object('id', hu.id, 'display_name', hu.display_name)\n                                    ORDER BY h.created_at, hu.id)\n                   FROM item_hearts h JOIN users hu ON hu.id = h.user_id\n                   WHERE h.item_id = i.id) AS \"hearts: Json<Vec<PublicUser>>\",\n                  (SELECT jsonb_agg(jsonb_build_object(\n                              'id', c.id, 'body', c.body, 'created_at', c.created_at,\n                              'author', jsonb_build_object('id', cu.id, 'display_name', cu.display_name))\n                                    ORDER BY c.created_at, c.id)\n                   FROM item_comments c JOIN users cu ON cu.id = c.author_id\n                   WHERE c.item_id = i.id) AS \"comments: Json<Vec<ItemComment>>\",\n                  i.created_at, i.updated_at, i.deleted_at\n           FROM box_items i\n           JOIN users u ON u.id = i.author_id\n           LEFT JOIN images im ON im.id = i.image_id\n           WHERE i.box_id = ANY($1)\n             AND ($2::uuid IS NULL OR i.id = $2)\n             AND (NOT $3::bool OR i.transform->>'surface' = 'lid_top')\n             AND (i.deleted_at IS NOT NULL) = $4::bool\n           ORDER BY i.created_at, i.id",
+  "query": "SELECT i.id, i.box_id, i.author_id, u.display_name AS author_display_name,\n                  i.kind, i.title, i.body, i.caption, i.image_id,\n                  im.content_type AS \"image_content_type?\", im.size_bytes AS \"image_size_bytes?\",\n                  im.width AS \"image_width?\", im.height AS \"image_height?\",\n                  i.transform AS \"transform: Json<ItemTransform>\",\n                  (SELECT jsonb_agg(jsonb_build_object('id', hu.id, 'display_name', hu.display_name)\n                                    ORDER BY h.created_at, hu.id)\n                   FROM item_hearts h JOIN users hu ON hu.id = h.user_id\n                   WHERE h.item_id = i.id) AS \"hearts: Json<Vec<PublicUser>>\",\n                  (SELECT jsonb_agg(jsonb_build_object(\n                              'id', c.id, 'body', c.body, 'created_at', c.created_at,\n                              'author', jsonb_build_object('id', cu.id, 'display_name', cu.display_name))\n                                    ORDER BY c.created_at, c.id)\n                   FROM item_comments c JOIN users cu ON cu.id = c.author_id\n                   WHERE c.item_id = i.id) AS \"comments: Json<Vec<ItemComment>>\",\n                  i.sealed_until, i.seal_opened_at, i.lat, i.lon,\n                  i.created_at, i.updated_at, i.deleted_at\n           FROM box_items i\n           JOIN users u ON u.id = i.author_id\n           LEFT JOIN images im ON im.id = i.image_id\n           WHERE i.box_id = ANY($1)\n             AND ($2::uuid IS NULL OR i.id = $2)\n             AND (NOT $3::bool OR i.transform->>'surface' = 'lid_top')\n             AND (i.deleted_at IS NOT NULL) = $4::bool\n           ORDER BY i.created_at, i.id",
   "describe": {
     "columns": [
       {
@@ -171,6 +171,50 @@
       },
       {
         "ordinal": 16,
+        "name": "sealed_until",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "box_items",
+            "name": "sealed_until"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "seal_opened_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "box_items",
+            "name": "seal_opened_at"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "lat",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "box_items",
+            "name": "lat"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "lon",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "box_items",
+            "name": "lon"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -181,7 +225,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 21,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -192,7 +236,7 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 22,
         "name": "deleted_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -228,10 +272,14 @@
       true,
       null,
       null,
+      true,
+      true,
+      true,
+      true,
       false,
       false,
       true
     ]
   },
-  "hash": "06a0765e548cb313c1df77aa0427450c5ca6229237baabd20c0a8943b84d2e13"
+  "hash": "d0f8ff9b0194b8b7c204af3932cbf69b4bc2dbeeb02ddbad7e5022aa5396963a"
 }

@@ -62,7 +62,7 @@ impl PanelKind {
             // Room for the register form, the taller of the two.
             PanelKind::Auth => Vec2::new(460.0, 760.0),
             // Only its Customize tab scrolls.
-            PanelKind::Box => Vec2::new(440.0, 700.0),
+            PanelKind::Box => Vec2::new(440.0, 760.0),
             PanelKind::Item => Vec2::new(380.0, 720.0),
             // Room for the lists of people to grow to `people::LISTS_MAX_HEIGHT`.
             PanelKind::People => Vec2::new(360.0, 720.0),
@@ -605,6 +605,11 @@ fn zoom_ui(ui: &mut egui::Ui, panels: &mut Panels, kind: PanelKind) {
     );
 }
 
+/// Something under the pointer uses the wheel itself this frame: the card doesn't zoom.
+pub fn keep_wheel(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(wheel_kept_id(), true));
+}
+
 fn wheel_kept_id() -> egui::Id {
     egui::Id::new("panel-wheel-kept")
 }
@@ -624,7 +629,7 @@ pub fn scroll_area(
         .show(ui, add);
     let scrolls = out.content_size.y > out.inner_rect.height() + 0.5;
     if scrolls && ui.rect_contains_pointer(out.inner_rect) {
-        ui.ctx().data_mut(|d| d.insert_temp(wheel_kept_id(), true));
+        keep_wheel(ui.ctx());
     }
 }
 

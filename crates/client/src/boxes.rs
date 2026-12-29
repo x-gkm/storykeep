@@ -310,14 +310,15 @@ fn on_press(
 }
 
 /// How high a box is picked up to be moved.
-const LIFT: f32 = 0.07;
+const LIFT: f32 = 0.045;
 /// How far it leans back from the way it is moved (radians, and per m/s).
-const MAX_LEAN: f32 = 0.13;
-const LEAN: f32 = 0.055;
-/// Picked up and let go it falls (m/s²; less than the real thing: it is a heavy box seen
-/// close) and bounces a little.
-const GRAVITY: f32 = 5.0;
-const BOUNCE: f32 = 0.22;
+const MAX_LEAN: f32 = 0.09;
+const LEAN: f32 = 0.05;
+/// How quickly it follows the hand: a heavy box comes along a little late (per second).
+const FOLLOW: f32 = 9.0;
+/// Let go it falls (m/s²) and hardly bounces.
+const GRAVITY: f32 = 8.5;
+const BOUNCE: f32 = 0.1;
 
 /// The way a box hangs in the hand and comes down on the table.
 #[derive(Default)]
@@ -339,7 +340,7 @@ impl Swing {
         let speed = if held { moved } else { Vec2::ZERO };
         self.speed += (speed - self.speed) * (1.0 - (-dt * 9.0).exp());
         if held {
-            self.lift = approach(self.lift, LIFT, dt, 14.0);
+            self.lift = approach(self.lift, LIFT, dt, 8.0);
             self.fall = 0.0;
         } else if self.lift > 0.0 || self.fall != 0.0 {
             self.fall -= GRAVITY * dt;
@@ -372,6 +373,7 @@ fn drag_box(
     scroll: Res<AccumulatedMouseScroll>,
     camera: Single<(&Camera, &GlobalTransform), With<OrbitCamera>>,
     layout: Res<BoxLayout>,
+    time: Res<Time>,
     api: Res<Api>,
     mut drag: ResMut<BoxDrag>,
     mut room: ResMut<Room>,
@@ -416,8 +418,9 @@ fn drag_box(
         && let Some(hit) = table_point(screen, camera, gt, d.height + LIFT)
     {
         let at = (hit + d.offset).clamp_length_max(PAN_LIMIT);
-        spot.x = at.x;
-        spot.z = at.y;
+        let dt = time.delta_secs();
+        spot.x = approach(spot.x, at.x, dt, FOLLOW);
+        spot.z = approach(spot.z, at.y, dt, FOLLOW);
     }
     let lines = wheel_lines(&scroll, &window);
     if lines != 0.0 {
@@ -468,10 +471,63 @@ pub struct BoxBody {
     swing: Swing,
     /// The soft dark under it, on the table.
     contact: Entity,
+    /// The wax seal over the lock of a time capsule still shut.
+    wax: Entity,
 }
 
 #[derive(Component)]
 struct ContactShadow;
+
+#[derive(Component)]
+struct WaxSeal;
+
+/// A disc of red wax over the lock with two ends of ribbon hanging from it.
+fn spawn_wax(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    body: Entity,
+    b: &MemoryBox,
+) -> Entity {
+    let d = dims_of(b);
+    let mut material = |r: f32, g: f32, b: f32, roughness: f32| {
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(r, g, b),
+            perceptual_roughness: roughness,
+            ..default()
+        })
+    };
+    let wax = material(0.5, 0.05, 0.04, 0.32);
+    let ribbon = material(0.42, 0.07, 0.06, 0.8);
+    let front = Quat::from_rotation_x(PI / 2.0);
+    commands
+        .spawn((
+            WaxSeal,
+            Transform::from_xyz(0.0, d.height - 0.07, d.depth * 0.5 + 0.062),
+            Visibility::Hidden,
+            ChildOf(body),
+        ))
+        .with_children(|c| {
+            for (radius, z) in [(0.082, 0.0), (0.056, 0.007)] {
+                c.spawn((
+                    Mesh3d(meshes.add(Cylinder::new(radius, 0.02).mesh().resolution(28))),
+                    MeshMaterial3d(wax.clone()),
+                    Transform::from_xyz(0.0, 0.0, z).with_rotation(front),
+                    Pickable::IGNORE,
+                ));
+            }
+            for side in [-1.0, 1.0] {
+                c.spawn((
+                    Mesh3d(meshes.add(Cuboid::new(0.04, 0.17, 0.004))),
+                    MeshMaterial3d(ribbon.clone()),
+                    Transform::from_xyz(side * 0.034, -0.11, -0.012)
+                        .with_rotation(Quat::from_rotation_z(side * 0.24)),
+                    Pickable::IGNORE,
+                ));
+            }
+        })
+        .id()
+}
 
 struct BoxEntity {
     root: Entity,
@@ -661,6 +717,7 @@ fn sync_boxes(
             bevy::light::NotShadowCaster,
         ))
         .id();
+        let wax = spawn_wax(&mut commands, &mut meshes, &mut materials, body, b);
         let glow = commands
             .spawn((glow_light(), Transform::default(), ChildOf(body)))
             .id();
@@ -683,6 +740,7 @@ fn sync_boxes(
                 ..default()
             },
             contact: contact_entity,
+            wax,
         });
         entities.0.insert(
             id,
@@ -919,6 +977,7 @@ fn animate_boxes(
             Without<PointLight>,
         ),
     >,
+    mut waxes: Query<&mut Visibility, (With<WaxSeal>, Without<TurnKnob>)>,
     layout: Res<BoxLayout>,
     knob_hover: Res<KnobHover>,
     drag: Res<BoxDrag>,
@@ -944,7 +1003,7 @@ fn animate_boxes(
         let appear = approach(body.appear, 1.0, dt, 6.0);
         // Open once the contents have arrived (unless the item in hand is on top of the
         // lid: then it is shut so that side faces you); peek while loading or hovered.
-        let lid_target = if lid_down.0 == Some(b.id) {
+        let lid_target = if lid_down.0 == Some(b.id) || b.is_sealed() {
             0.0
         } else if selected && open.detail_for(b.id).is_some() {
             1.0
@@ -988,6 +1047,16 @@ fn animate_boxes(
         let target = Transform::from_xyz(0.0, lift, 0.0)
             .with_rotation(body.swing.lean(spot.map_or(0.0, |p| p.rotation)))
             .with_scale(Vec3::splat(grow));
+        if let Ok(mut visible) = waxes.get_mut(body.wax) {
+            let wanted = if b.is_sealed() {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+            if *visible != wanted {
+                *visible = wanted;
+            }
+        }
         // Higher up its shadow on the table is wider and fainter.
         if let Ok((mut tf, material)) = contacts.get_mut(body.contact) {
             let up = (lift / 0.3).min(1.0);
@@ -1121,6 +1190,10 @@ fn name_tags(
         if b.role != BoxRole::Owner {
             text.push_str("  \u{00b7} ");
             text.push_str(&tf("from {}", &[&b.owner.display_name]));
+        }
+        if let Some(seal) = b.seal.filter(|s| s.is_shut()) {
+            text.push_str("  \u{00b7} ");
+            text.push_str(&crate::capsule::tag(&seal));
         }
         if let Some(here) = presence.line(b.id, &session) {
             text.push_str("  \u{00b7} ");

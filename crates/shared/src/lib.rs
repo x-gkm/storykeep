@@ -39,6 +39,8 @@ pub mod limits {
     pub const COMMENTS_PER_ITEM: usize = 200;
     /// How long a deleted box or item can still be put back.
     pub const TRASH_DAYS: u32 = 30;
+    /// Longest a time capsule or a letter can be sealed for.
+    pub const SEAL_MAX_YEARS: u32 = 100;
 }
 
 // ---------------------------------------------------------------------------
@@ -417,8 +419,40 @@ pub struct MemoryBox {
     /// the table whether or not the box is open.
     #[serde(default)]
     pub on_lid: Vec<BoxItem>,
+    /// Set if the box is, or was, a time capsule.
+    #[serde(default)]
+    pub seal: Option<Seal>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl MemoryBox {
+    /// A time capsule still shut: nobody sees what is inside or changes it.
+    pub fn is_sealed(&self) -> bool {
+        self.seal.is_some_and(|s| s.is_shut())
+    }
+}
+
+/// Something shut until a moment chosen when sealing it: a box (a time capsule) or a note
+/// (a letter). Until it is opened the server gives its contents to nobody, its owner and
+/// author included. It can't be opened early, and once opened never be sealed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seal {
+    /// From then on it can be opened.
+    pub opens_at: DateTime<Utc>,
+    pub opened_at: Option<DateTime<Utc>>,
+}
+
+impl Seal {
+    pub fn is_shut(&self) -> bool {
+        self.opened_at.is_none()
+    }
+}
+
+/// `POST /api/boxes/{id}/seal`: makes the box a time capsule. Owner only, once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SealRequest {
+    pub opens_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -471,8 +505,20 @@ pub struct ShareRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemContent {
-    Note { title: String, body: String },
-    Image { image: ImageInfo, caption: String },
+    Note {
+        title: String,
+        body: String,
+    },
+    Image {
+        image: ImageInfo,
+        caption: String,
+    },
+    /// A point on the map (degrees, WGS 84).
+    Place {
+        name: String,
+        lat: f64,
+        lon: f64,
+    },
 }
 
 /// The face of a box an item lies or hangs on.
@@ -591,9 +637,19 @@ pub struct BoxItem {
     /// Oldest first.
     #[serde(default)]
     pub comments: Vec<ItemComment>,
+    /// Set for a sealed letter, opened or not. While shut its `body` comes empty.
+    #[serde(default)]
+    pub seal: Option<Seal>,
     pub created_at: DateTime<Utc>,
     /// When its text last changed (not when it was moved, hearted or commented on).
     pub updated_at: DateTime<Utc>,
+}
+
+impl BoxItem {
+    /// A letter still sealed.
+    pub fn is_sealed(&self) -> bool {
+        self.seal.is_some_and(|s| s.is_shut())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -634,6 +690,16 @@ pub enum CreateItemRequest {
         body: String,
         #[serde(default)]
         transform: Option<ItemTransform>,
+        /// Seals it as a letter nobody can read until then.
+        #[serde(default)]
+        opens_at: Option<DateTime<Utc>>,
+    },
+    Place {
+        name: String,
+        lat: f64,
+        lon: f64,
+        #[serde(default)]
+        transform: Option<ItemTransform>,
     },
     /// `image_id` must come from a prior `POST /api/images` by the same user.
     Image {
@@ -649,6 +715,7 @@ pub enum CreateItemRequest {
 /// Moving an item is `PUT …/items/{id}/transform` instead, open to all but viewers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateItemRequest {
+    /// Of a note, or the name of a place.
     pub title: Option<String>,
     pub body: Option<String>,
     pub caption: Option<String>,
@@ -713,8 +780,8 @@ pub enum ServerEvent {
     BoxShares {
         box_id: Uuid,
     },
-    /// A box was renamed or restyled. Only its own fields count (name, style,
-    /// appearance, `updated_at`): role, placement, `on_lid` and `item_count` are mine.
+    /// A box was renamed, restyled, sealed or opened. Only its own fields count (name,
+    /// style, appearance, seal, `updated_at`): role, placement, `on_lid` and `item_count` are mine.
     BoxUpdated {
         memory_box: MemoryBox,
     },

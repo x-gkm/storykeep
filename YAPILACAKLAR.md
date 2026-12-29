@@ -42,6 +42,13 @@
 - [x] Türkçe arayüz (tarayıcı Türkçeyse kendiliğinden, menüden değişir)
 - [ ] İki gerçek kişiyle elle deneme
 
+## 3d. Zaman kapsülü, mektup, yer
+
+- [x] Kutuyu zaman kapsülü olarak mühürleme: erken açılmıyor, açılınca tekrar mühürlenmiyor
+- [x] Mühürlü mektup
+- [x] Harita kartı: arama, konumum, tıklayarak işaretleme, Yandex Haritalar'da açma
+- [x] Menüde kutu listesi okla açılıp kapanıyor
+
 ## 3c. Görüntü
 
 - [x] Ahşap ve teneke dokusu, içte keçe, örtüde kumaş dokusu, kâğıtta lif
@@ -52,6 +59,7 @@
 - [x] Kartlar tekerlekle, kıstırmayla veya − / + ile büyüyor, fotoğraf kartta büyük görünüyor
 - [x] Taşınan kutu kalkıyor, eğiliyor, masaya iniyor; gölgesi ve ışık masaya bağlı
 - [x] Yıpranmış örtü, eski pirinç, köşelere doğru kararan ışık
+- [x] Kapitone kadife iç, daha aydınlık masa, daha ağır kutu
 - [ ] Telefonda akıcılık denemesi
 
 ## 4. Yayına alma (deploy)

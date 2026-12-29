@@ -297,6 +297,22 @@ fn handle_room_replies(
                 }
                 Err(e) => toasts.error(tf("Could not put it back: {}", &[e])),
             },
+            ApiReply::BoxSealed { id, result } => match result {
+                Ok(new) => {
+                    if let Some(b) = room.get_mut(*id) {
+                        b.seal = new.seal;
+                    }
+                    toasts.info(if new.is_sealed() {
+                        t("The capsule is sealed")
+                    } else {
+                        t("The capsule is open")
+                    });
+                    if open.id == Some(*id) {
+                        api.load_box(*id);
+                    }
+                }
+                Err(e) => toasts.error(e.message.clone()),
+            },
             ApiReply::BoxLeft { id, result } => match result {
                 Ok(()) => {
                     room.boxes.retain(|b| b.id != *id);
@@ -316,6 +332,17 @@ fn handle_room_replies(
             }
             // Boxes came or went (or were moved, in another tab of mine).
             ApiReply::Live(ServerEvent::Boxes) => api.load_boxes(),
+            // Sealed or opened by somebody: other contents to show.
+            ApiReply::Live(ServerEvent::BoxUpdated { memory_box: new }) => {
+                if let Some(b) = room.get_mut(new.id)
+                    && b.seal != new.seal
+                {
+                    b.seal = new.seal;
+                    if open.id == Some(new.id) {
+                        api.load_box(new.id);
+                    }
+                }
+            }
             // Who it is shared with changed (in another tab of mine).
             ApiReply::Live(ServerEvent::BoxShares { box_id }) => {
                 if open.id == Some(*box_id) {
@@ -362,7 +389,7 @@ fn handle_box_detail(
             match result {
                 Ok(detail) => {
                     if let Some(b) = room.get_mut(*id) {
-                        b.item_count = detail.items.len() as i64;
+                        b.item_count = detail.memory_box.item_count;
                     }
                     open.detail = Some(detail.clone());
                     open.error = None;

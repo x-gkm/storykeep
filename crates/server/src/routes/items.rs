@@ -35,6 +35,10 @@ struct ItemRow {
     /// `None`: no hearts.
     hearts: Option<Json<Vec<PublicUser>>>,
     comments: Option<Json<Vec<ItemComment>>>,
+    sealed_until: Option<DateTime<Utc>>,
+    seal_opened_at: Option<DateTime<Utc>>,
+    lat: Option<f64>,
+    lon: Option<f64>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
@@ -42,10 +46,20 @@ struct ItemRow {
 
 impl ItemRow {
     fn into_api(self) -> AppResult<BoxItem> {
+        let seal = boxes::seal(self.sealed_until, self.seal_opened_at);
         let content = match self.kind.as_str() {
             "note" => ItemContent::Note {
                 title: self.title.unwrap_or_default(),
-                body: self.body.unwrap_or_default(),
+                // A sealed letter shows only what is written on the outside.
+                body: match seal {
+                    Some(s) if s.is_shut() => String::new(),
+                    _ => self.body.unwrap_or_default(),
+                },
+            },
+            "place" => ItemContent::Place {
+                name: self.title.unwrap_or_default(),
+                lat: self.lat.unwrap_or_default(),
+                lon: self.lon.unwrap_or_default(),
             },
             "image" => {
                 let (Some(id), Some(content_type), Some(size_bytes)) = (
@@ -86,6 +100,7 @@ impl ItemRow {
             content,
             transform: self.transform.map(|t| t.0),
             hearts: self.hearts.map(|h| h.0).unwrap_or_default(),
+            seal,
             comments: self.comments.map(|c| c.0).unwrap_or_default(),
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -123,6 +138,7 @@ async fn load(db: impl PgExecutor<'_>, box_ids: &[Uuid], pick: Pick) -> AppResul
                                     ORDER BY c.created_at, c.id)
                    FROM item_comments c JOIN users cu ON cu.id = c.author_id
                    WHERE c.item_id = i.id) AS "comments: Json<Vec<ItemComment>>",
+                  i.sealed_until, i.seal_opened_at, i.lat, i.lon,
                   i.created_at, i.updated_at, i.deleted_at
            FROM box_items i
            JOIN users u ON u.id = i.author_id
@@ -225,6 +241,13 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and(auth(state.clone()))
         .and_then(|bid, iid, s, sess| run(restore(s, sess, bid, iid)));
 
+    let open = warp::path!("boxes" / Uuid / "items" / Uuid / "open")
+        .and(warp::post())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|bid, iid, s, sess| run(open(s, sess, bid, iid)));
+
     let heart = warp::path!("boxes" / Uuid / "items" / Uuid / "heart")
         .and(
             warp::put()
@@ -253,6 +276,8 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and_then(|bid, iid, cid, s, sess| run(uncomment(s, sess, bid, iid, cid)));
 
     let extras = trash
+        .or(open)
+        .unify()
         .or(restore)
         .unify()
         .or(heart)
@@ -289,9 +314,13 @@ async fn create(
             title,
             body,
             transform,
+            opens_at,
         } => {
             if let Some(t) = &transform {
                 validate::transform(t)?;
+            }
+            if let Some(at) = opens_at {
+                validate::opens_at(at)?;
             }
             let title = validate::note_title(&title)?;
             let body = validate::note_body(&body)?;
@@ -299,13 +328,39 @@ async fn create(
                 return Err(AppError::bad_request("a note needs a title or a body"));
             }
             sqlx::query!(
-                r#"INSERT INTO box_items (id, box_id, author_id, kind, title, body, transform)
-                   VALUES ($1, $2, $3, 'note', $4, $5, $6)"#,
+                r#"INSERT INTO box_items (id, box_id, author_id, kind, title, body, transform, sealed_until)
+                   VALUES ($1, $2, $3, 'note', $4, $5, $6, $7)"#,
                 id,
                 box_id,
                 me,
                 title,
                 body,
+                transform.as_ref().map(Json) as _,
+                opens_at,
+            )
+            .execute(&state.db)
+            .await?;
+        }
+        CreateItemRequest::Place {
+            name,
+            lat,
+            lon,
+            transform,
+        } => {
+            if let Some(t) = &transform {
+                validate::transform(t)?;
+            }
+            let name = validate::place_name(&name)?;
+            validate::position(lat, lon)?;
+            sqlx::query!(
+                r#"INSERT INTO box_items (id, box_id, author_id, kind, title, lat, lon, transform)
+                   VALUES ($1, $2, $3, 'place', $4, $5, $6, $7)"#,
+                id,
+                box_id,
+                me,
+                name,
+                lat,
+                lon,
                 transform.as_ref().map(Json) as _,
             )
             .execute(&state.db)
@@ -364,7 +419,7 @@ async fn load_editable(
     box_id: Uuid,
     item_id: Uuid,
 ) -> AppResult<BoxItem> {
-    let role = boxes::role(&state.db, box_id, me).await?;
+    let role = boxes::role_inside(&state.db, box_id, me).await?;
     let item = load_one(&state.db, box_id, item_id).await?;
     if !role.can_edit_item(item.author.id == me) {
         return Err(AppError::forbidden(
@@ -382,6 +437,9 @@ async fn update(
     req: UpdateItemRequest,
 ) -> AppResult<Response> {
     let item = load_editable(&state, sess.user_id, box_id, item_id).await?;
+    if item.is_sealed() {
+        return Err(AppError::conflict("this letter is sealed"));
+    }
     let changed = match item.content {
         ItemContent::Note { title, body } => {
             let title = match req.title {
@@ -423,6 +481,19 @@ async fn update(
             } else {
                 1
             }
+        }
+        ItemContent::Place { name, .. } => {
+            let name = validate::place_name(req.title.as_deref().unwrap_or(&name))?;
+            sqlx::query!(
+                r#"UPDATE box_items SET title = $2, updated_at = now()
+                   WHERE id = $1 AND ($3::timestamptz IS NULL OR updated_at = $3)"#,
+                item_id,
+                name,
+                req.base_updated_at,
+            )
+            .execute(&state.db)
+            .await?
+            .rows_affected()
         }
     };
     if changed == 0 {
@@ -515,7 +586,7 @@ async fn place(
 
 /// The deleted items the caller may put back (those they may delete), last deleted first.
 async fn trash(state: AppState, sess: Session, box_id: Uuid) -> AppResult<Response> {
-    let role = boxes::role(&state.db, box_id, sess.user_id).await?;
+    let role = boxes::role_inside(&state.db, box_id, sess.user_id).await?;
     let pick = Pick {
         deleted: true,
         ..Pick::default()
@@ -543,7 +614,7 @@ async fn restore(
     box_id: Uuid,
     item_id: Uuid,
 ) -> AppResult<Response> {
-    let role = boxes::role(&state.db, box_id, sess.user_id).await?;
+    let role = boxes::role_inside(&state.db, box_id, sess.user_id).await?;
     let author = sqlx::query_scalar!(
         r#"SELECT author_id FROM box_items
            WHERE id = $1 AND box_id = $2 AND deleted_at IS NOT NULL"#,
@@ -578,6 +649,25 @@ async fn restore(
     Ok(json(&item))
 }
 
+/// Breaks the seal of a letter whose time has come, for everybody and for good.
+async fn open(state: AppState, sess: Session, box_id: Uuid, item_id: Uuid) -> AppResult<Response> {
+    boxes::require_add(&state.db, box_id, sess.user_id).await?;
+    let opened = sqlx::query!(
+        r#"UPDATE box_items SET seal_opened_at = now(), updated_at = now()
+           WHERE id = $1 AND box_id = $2 AND deleted_at IS NULL
+             AND sealed_until <= now() AND seal_opened_at IS NULL"#,
+        item_id,
+        box_id
+    )
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if opened == 0 && load_one(&state.db, box_id, item_id).await?.is_sealed() {
+        return Err(AppError::forbidden("it is not time to open this yet"));
+    }
+    updated(&state, &sess, box_id, item_id).await
+}
+
 /// Gives the item a heart, or takes it back. Anybody in the box may.
 async fn heart(
     state: AppState,
@@ -587,7 +677,7 @@ async fn heart(
     on: bool,
 ) -> AppResult<Response> {
     let me = sess.user_id;
-    boxes::role(&state.db, box_id, me).await?;
+    boxes::role_inside(&state.db, box_id, me).await?;
     load_one(&state.db, box_id, item_id).await?;
     if on {
         sqlx::query!(
@@ -642,7 +732,7 @@ async fn uncomment(
     item_id: Uuid,
     comment_id: Uuid,
 ) -> AppResult<Response> {
-    let role = boxes::role(&state.db, box_id, sess.user_id).await?;
+    let role = boxes::role_inside(&state.db, box_id, sess.user_id).await?;
     let item = load_one(&state.db, box_id, item_id).await?;
     let comment = item
         .comments

@@ -1854,3 +1854,205 @@ async fn who_has_a_box_open() {
     assert_eq!((gone.box_id, gone.users.len()), (b.id, 0));
     assert!(gone.version > version);
 }
+
+/// Lets the moment something was sealed until pass.
+async fn time_passes(state: &AppState, table: &str, id: Uuid) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {table} SET sealed_until = now() - interval '1 second' WHERE id = $1"
+    )))
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_time_capsule_opens_once_and_only_when_it_is_time() {
+    use StatusCode as S;
+    let Some(state) = setup_state().await else {
+        return;
+    };
+    let api = api(state.clone());
+    let (mut owner, _, mut friend, _, b) = shared_box(&api, "editor").await;
+    let url = format!("/api/boxes/{}", b.id);
+    let n = note(&mut owner, &b, "inside").await;
+    let item = format!("{url}/items/{}", n.id);
+    let img: ImageInfo = owner
+        .upload("a.png", TINY_PNG)
+        .await
+        .expect(S::CREATED)
+        .json();
+    owner
+        .post(
+            &format!("{url}/items"),
+            &json!({"kind": "image", "image_id": img.id}),
+        )
+        .await
+        .expect(S::CREATED);
+    friend.get(&img.url).await.expect(S::OK);
+    let at =
+        |secs: i64| json!({ "opens_at": chrono::Utc::now() + chrono::TimeDelta::seconds(secs) });
+    let (seal, open) = (format!("{url}/seal"), format!("{url}/open"));
+
+    friend.post(&seal, &at(3600)).await.expect(S::FORBIDDEN);
+    owner.post(&seal, &at(-5)).await.expect(S::BAD_REQUEST);
+    owner
+        .post(&seal, &at(200 * 366 * 86400))
+        .await
+        .expect(S::BAD_REQUEST);
+    let sealed: MemoryBox = owner.post(&seal, &at(3600)).await.expect(S::OK).json();
+    assert!(sealed.is_sealed());
+    // No second thoughts.
+    owner.post(&seal, &at(60)).await.expect(S::CONFLICT);
+
+    // Shut for everybody, its owner included.
+    for c in [&mut owner, &mut friend] {
+        let d: BoxDetail = c.get(&url).await.expect(S::OK).json();
+        assert!(d.items.is_empty() && d.memory_box.is_sealed());
+        assert_eq!(d.memory_box.item_count, 2);
+        c.empty("POST", &open).await.expect(S::FORBIDDEN);
+        c.patch(&item, &json!({"body": "x"}))
+            .await
+            .expect(S::CONFLICT);
+        c.empty("DELETE", &item).await.expect(S::CONFLICT);
+        c.empty("PUT", &format!("{item}/heart"))
+            .await
+            .expect(S::CONFLICT);
+        c.get(&format!("{url}/trash")).await.expect(S::CONFLICT);
+        c.post(
+            &format!("{url}/items"),
+            &json!({"kind": "note", "title": "late", "body": ""}),
+        )
+        .await
+        .expect(S::CONFLICT);
+    }
+    friend.get(&img.url).await.expect(S::NOT_FOUND);
+
+    // Deleting and putting it back doesn't open it.
+    owner.empty("DELETE", &url).await.expect(S::NO_CONTENT);
+    let back: MemoryBox = owner
+        .empty("POST", &format!("{url}/restore"))
+        .await
+        .expect(S::OK)
+        .json();
+    assert!(back.is_sealed());
+
+    time_passes(&state, "memory_boxes", b.id).await;
+    // Time alone doesn't open it: somebody has to.
+    let d: BoxDetail = friend.get(&url).await.expect(S::OK).json();
+    assert!(d.items.is_empty());
+    let opened: MemoryBox = friend.empty("POST", &open).await.expect(S::OK).json();
+    assert!(!opened.is_sealed());
+    let d: BoxDetail = owner.get(&url).await.expect(S::OK).json();
+    assert_eq!(d.items.len(), 2);
+    friend.get(&img.url).await.expect(S::OK);
+    owner
+        .patch(&item, &json!({"body": "x"}))
+        .await
+        .expect(S::OK);
+    // Opened for good; opening it again changes nothing.
+    owner.post(&seal, &at(3600)).await.expect(S::CONFLICT);
+    let again: MemoryBox = owner.empty("POST", &open).await.expect(S::OK).json();
+    assert_eq!(again.seal, opened.seal);
+}
+
+#[tokio::test]
+async fn a_sealed_letter_keeps_its_secret() {
+    use StatusCode as S;
+    let Some(state) = setup_state().await else {
+        return;
+    };
+    let api = api(state.clone());
+    let (mut owner, _, mut friend, _, b) = shared_box(&api, "contributor").await;
+    let url = format!("/api/boxes/{}", b.id);
+    let letter = |secs: i64| {
+        json!({"kind": "note", "title": "For you", "body": "secret",
+               "opens_at": chrono::Utc::now() + chrono::TimeDelta::seconds(secs)})
+    };
+    owner
+        .post(&format!("{url}/items"), &letter(-5))
+        .await
+        .expect(S::BAD_REQUEST);
+    let r = owner
+        .post(&format!("{url}/items"), &letter(3600))
+        .await
+        .expect(S::CREATED);
+    assert!(!String::from_utf8_lossy(&r.body).contains("secret"));
+    let i: BoxItem = r.json();
+    let item = format!("{url}/items/{}", i.id);
+    for c in [&mut owner, &mut friend] {
+        let r = c.get(&url).await.expect(S::OK);
+        let text = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(text.contains("For you") && !text.contains("secret"));
+        c.empty("POST", &format!("{item}/open"))
+            .await
+            .expect(S::FORBIDDEN);
+    }
+    owner
+        .patch(&item, &json!({"body": "changed"}))
+        .await
+        .expect(S::CONFLICT);
+    // The outside is still like any other item.
+    let r = friend
+        .empty("PUT", &format!("{item}/heart"))
+        .await
+        .expect(S::OK);
+    assert!(!String::from_utf8_lossy(&r.body).contains("secret"));
+    // In the bin, too.
+    owner.empty("DELETE", &item).await.expect(S::NO_CONTENT);
+    let r = owner.get(&format!("{url}/trash")).await.expect(S::OK);
+    assert!(!String::from_utf8_lossy(&r.body).contains("secret"));
+    owner
+        .empty("POST", &format!("{item}/restore"))
+        .await
+        .expect(S::OK);
+
+    time_passes(&state, "box_items", i.id).await;
+    let opened: BoxItem = friend
+        .empty("POST", &format!("{item}/open"))
+        .await
+        .expect(S::OK)
+        .json();
+    assert!(matches!(&opened.content, ItemContent::Note { body, .. } if body == "secret"));
+    owner
+        .patch(&item, &json!({"body": "changed"}))
+        .await
+        .expect(S::OK);
+}
+
+#[tokio::test]
+async fn places_on_the_map() {
+    use StatusCode as S;
+    let api = setup_or_skip!();
+    let (mut owner, _, mut friend, _, b) = shared_box(&api, "viewer").await;
+    let items = format!("/api/boxes/{}/items", b.id);
+    let place =
+        |lat: f64, lon: f64| json!({"kind": "place", "name": " Marmaris ", "lat": lat, "lon": lon});
+    for (lat, lon) in [(91.0, 0.0), (0.0, -181.0)] {
+        owner
+            .post(&items, &place(lat, lon))
+            .await
+            .expect(S::BAD_REQUEST);
+    }
+    friend
+        .post(&items, &place(36.85, 28.27))
+        .await
+        .expect(S::FORBIDDEN);
+    let i: BoxItem = owner
+        .post(&items, &place(36.85, 28.27))
+        .await
+        .expect(S::CREATED)
+        .json();
+    let marmaris = ItemContent::Place {
+        name: "Marmaris".into(),
+        lat: 36.85,
+        lon: 28.27,
+    };
+    assert_eq!(i.content, marmaris);
+    let i: BoxItem = owner
+        .patch(&format!("{items}/{}", i.id), &json!({"title": "Beach"}))
+        .await
+        .expect(S::OK)
+        .json();
+    assert!(matches!(i.content, ItemContent::Place { ref name, .. } if name == "Beach"));
+}

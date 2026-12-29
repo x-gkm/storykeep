@@ -52,7 +52,7 @@ impl Plugin for ScenePlugin {
         app.insert_resource(ClearColor(TABLE_COLOR))
             .insert_resource(GlobalAmbientLight {
                 color: Color::srgb(1.0, 0.82, 0.66),
-                brightness: 60.0,
+                brightness: 105.0,
                 ..default()
             })
             .add_systems(Startup, spawn_table)
@@ -91,7 +91,7 @@ const CLOTH_TILE: f32 = 1.6;
 /// The tablecloth's colour until its texture has loaded, and the tint over it after
 /// (a little warmer than drawn).
 const CLOTH_LOADING: Color = Color::srgb(0.1, 0.04, 0.04);
-const CLOTH_TINT: Color = Color::srgb(1.0, 0.92, 0.9);
+const CLOTH_TINT: Color = Color::srgb(1.0, 0.95, 0.93);
 
 /// The tablecloth's material, waiting for its texture.
 #[derive(Resource)]
@@ -193,10 +193,10 @@ fn spawn_table(
         Lamp,
         SpotLight {
             color: Color::srgb(1.0, 0.93, 0.84),
-            intensity: 2_100_000.0,
+            intensity: 3_300_000.0,
             range: 30.0,
             radius: 0.4,
-            outer_angle: 0.62,
+            outer_angle: 0.72,
             inner_angle: 0.12,
             shadow_maps_enabled: true,
             ..default()

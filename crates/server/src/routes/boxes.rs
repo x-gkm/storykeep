@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgExecutor, PgPool, types::Json};
 use storykeep_shared::{
     Appearance, BoxDetail, BoxPlacement, BoxRole, BoxShare, BoxStyle, CreateBoxRequest, MemoryBox,
-    PublicUser, ServerEvent, ShareRequest, TrashedBox, UpdateBoxRequest, limits,
+    PublicUser, Seal, SealRequest, ServerEvent, ShareRequest, TrashedBox, UpdateBoxRequest, limits,
 };
 use uuid::Uuid;
 use warp::{Filter, filters::BoxedFilter, http::StatusCode, reply::Response};
@@ -30,8 +30,17 @@ struct BoxRow {
     placement: Option<Json<BoxPlacement>>,
     /// The caller's `box_shares.role`; `None` for the owner.
     share_role: Option<String>,
+    sealed_until: Option<DateTime<Utc>>,
+    seal_opened_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+}
+
+pub fn seal(until: Option<DateTime<Utc>>, opened_at: Option<DateTime<Utc>>) -> Option<Seal> {
+    until.map(|opens_at| Seal {
+        opens_at,
+        opened_at,
+    })
 }
 
 /// The caller's role from the box's owner and their share, if any.
@@ -67,6 +76,7 @@ impl BoxRow {
             item_count: self.item_count,
             placement: self.placement.map(|p| p.0),
             on_lid: Vec::new(),
+            seal: seal(self.sealed_until, self.seal_opened_at),
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -81,7 +91,7 @@ pub async fn load_visible(db: &PgPool, id: Uuid, me: Uuid) -> AppResult<MemoryBo
                   b.appearance AS "appearance: Json<Appearance>",
                   (SELECT count(*) FROM box_items i WHERE i.box_id = b.id AND i.deleted_at IS NULL) AS "item_count!",
                   p.placement AS "placement?: Json<BoxPlacement>",
-                  s.role AS "share_role?",
+                  s.role AS "share_role?", b.sealed_until, b.seal_opened_at,
                   b.created_at, b.updated_at
            FROM memory_boxes b JOIN users u ON u.id = b.owner_id
            LEFT JOIN box_placements p ON p.box_id = b.id AND p.user_id = $2
@@ -138,9 +148,26 @@ async fn require_owner(db: impl PgExecutor<'_>, id: Uuid, me: Uuid) -> AppResult
     }
 }
 
-/// 404 if invisible, 403 if they may only look.
-pub async fn require_add(db: impl PgExecutor<'_>, id: Uuid, me: Uuid) -> AppResult<()> {
-    if role(db, id, me).await?.can_add() {
+/// The caller's role towards what is *in* the box: like [`role`], but 409 while it is a
+/// time capsule still shut. Everything about items goes through here.
+pub async fn role_inside(db: &PgPool, id: Uuid, me: Uuid) -> AppResult<BoxRole> {
+    let role = role(db, id, me).await?;
+    let shut = sqlx::query_scalar!(
+        r#"SELECT sealed_until IS NOT NULL AND seal_opened_at IS NULL AS "shut!"
+           FROM memory_boxes WHERE id = $1"#,
+        id
+    )
+    .fetch_one(db)
+    .await?;
+    if shut {
+        return Err(AppError::conflict("this time capsule is sealed"));
+    }
+    Ok(role)
+}
+
+/// 404 if invisible, 403 if they may only look, 409 while sealed.
+pub async fn require_add(db: &PgPool, id: Uuid, me: Uuid) -> AppResult<()> {
+    if role_inside(db, id, me).await?.can_add() {
         Ok(())
     } else {
         Err(AppError::forbidden("you can only look at this box"))
@@ -182,6 +209,21 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and(with_state(state.clone()))
         .and(auth(state.clone()))
         .and_then(|id, s, sess| run(delete(s, sess, id)));
+
+    let seal = warp::path!("boxes" / Uuid / "seal")
+        .and(warp::post())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and(json_body())
+        .and_then(|id, s, sess, body| run(seal_box(s, sess, id, body)));
+
+    let open = warp::path!("boxes" / Uuid / "open")
+        .and(warp::post())
+        .and(csrf())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|id, s, sess| run(open_box(s, sess, id)));
 
     let trash = warp::path!("trash")
         .and(warp::get())
@@ -234,6 +276,10 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .unify()
         .or(delete)
         .unify()
+        .or(seal)
+        .unify()
+        .or(open)
+        .unify()
         .or(trash)
         .unify()
         .or(restore)
@@ -257,7 +303,7 @@ async fn list(state: AppState, sess: Session) -> AppResult<Response> {
                   b.appearance AS "appearance: Json<Appearance>",
                   (SELECT count(*) FROM box_items i WHERE i.box_id = b.id AND i.deleted_at IS NULL) AS "item_count!",
                   p.placement AS "placement?: Json<BoxPlacement>",
-                  s.role AS "share_role?",
+                  s.role AS "share_role?", b.sealed_until, b.seal_opened_at,
                   b.created_at, b.updated_at
            FROM memory_boxes b JOIN users u ON u.id = b.owner_id
            LEFT JOIN box_placements p ON p.box_id = b.id AND p.user_id = $1
@@ -306,7 +352,12 @@ async fn create(state: AppState, sess: Session, req: CreateBoxRequest) -> AppRes
 async fn detail(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
     let me = sess.user_id;
     let memory_box = load_visible(&state.db, id, me).await?;
-    let items = items::load_for_box(&state.db, id).await?;
+    // Of a time capsule still shut only what lies on its lid shows.
+    let items = if memory_box.is_sealed() {
+        memory_box.on_lid.clone()
+    } else {
+        items::load_for_box(&state.db, id).await?
+    };
     let shared_with = if memory_box.role == BoxRole::Owner {
         sqlx::query!(
             r#"SELECT u.id, u.display_name, s.role FROM box_shares s JOIN users u ON u.id = s.user_id
@@ -366,15 +417,7 @@ async fn update(
     )
     .execute(&state.db)
     .await?;
-    let memory_box = load_visible(&state.db, id, me).await?;
-    state.events.publish(
-        members(&state.db, id).await?,
-        &ServerEvent::BoxUpdated {
-            memory_box: memory_box.clone(),
-        },
-        sess.client,
-    );
-    Ok(json(&memory_box))
+    updated(&state, &sess, id).await
 }
 
 /// Off everybody's table, but the owner can put it back for a while (see [`restore`]).
@@ -393,6 +436,64 @@ async fn delete(state: AppState, sess: Session, id: Uuid) -> AppResult<Response>
         .events
         .publish(members, &ServerEvent::Boxes, sess.client);
     Ok(no_content())
+}
+
+/// Makes the box a time capsule. There is no way back but waiting: not for its owner
+/// either. Only once, ever.
+async fn seal_box(
+    state: AppState,
+    sess: Session,
+    id: Uuid,
+    req: SealRequest,
+) -> AppResult<Response> {
+    require_owner(&state.db, id, sess.user_id).await?;
+    validate::opens_at(req.opens_at)?;
+    let sealed = sqlx::query!(
+        r#"UPDATE memory_boxes SET sealed_until = $2, updated_at = now()
+           WHERE id = $1 AND sealed_until IS NULL"#,
+        id,
+        req.opens_at
+    )
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if sealed == 0 {
+        return Err(AppError::conflict("a box can be a time capsule only once"));
+    }
+    updated(&state, &sess, id).await
+}
+
+/// Opens a time capsule whose time has come, for everybody and for good. Anybody in the
+/// box but a viewer may.
+async fn open_box(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
+    if !role(&state.db, id, sess.user_id).await?.can_add() {
+        return Err(AppError::forbidden("you can only look at this box"));
+    }
+    let opened = sqlx::query!(
+        r#"UPDATE memory_boxes SET seal_opened_at = now(), updated_at = now()
+           WHERE id = $1 AND sealed_until <= now() AND seal_opened_at IS NULL"#,
+        id
+    )
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if opened == 0 && load_visible(&state.db, id, sess.user_id).await?.is_sealed() {
+        return Err(AppError::forbidden("it is not time to open this yet"));
+    }
+    updated(&state, &sess, id).await
+}
+
+/// Answers with the changed box, and tells the others.
+async fn updated(state: &AppState, sess: &Session, id: Uuid) -> AppResult<Response> {
+    let memory_box = load_visible(&state.db, id, sess.user_id).await?;
+    state.events.publish(
+        members(&state.db, id).await?,
+        &ServerEvent::BoxUpdated {
+            memory_box: memory_box.clone(),
+        },
+        sess.client,
+    );
+    Ok(json(&memory_box))
 }
 
 /// The caller's deleted boxes, last deleted first.
