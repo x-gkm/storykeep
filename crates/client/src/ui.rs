@@ -12,10 +12,14 @@ use bevy_egui::{
     PrimaryEguiContext, egui,
 };
 
-use crate::api::Api;
+use storykeep_shared::TrashedBox;
+
+use crate::api::{Api, ApiReply};
 use crate::editor;
+use crate::lang::{self, Lang, t, tf};
 use crate::panels::{PanelContext, Panels};
-use crate::state::{AppState, Room, Session, Toasts};
+use crate::state::{AppState, Room, Session, Toasts, Undo};
+use crate::web;
 
 /// Screen-space drawing order within the primary egui pass.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,6 +53,9 @@ pub struct UiPointer {
 pub struct UiToggles {
     pub people_open: bool,
     menu_open: bool,
+    /// My deleted boxes, listed in the menu.
+    trash_open: bool,
+    trash: Option<Vec<TrashedBox>>,
 }
 
 pub struct UiPlugin;
@@ -69,6 +76,7 @@ impl Plugin for UiPlugin {
                 (UiSet::Background, UiSet::Overlay, UiSet::End).chain(),
             )
             .add_systems(PreUpdate, theme_new_contexts)
+            .add_systems(Update, hear_trash.run_if(in_state(AppState::Room)))
             .add_systems(
                 EguiPrimaryContextPass,
                 (logo_and_menu, toasts, boot_overlay).in_set(UiSet::Overlay),
@@ -237,7 +245,7 @@ pub fn primary_button(text: &str) -> egui::Button<'static> {
 pub fn small_caps(ui: &mut egui::Ui, text: &str) {
     let mut job = egui::text::LayoutJob::default();
     job.append(
-        &text.to_uppercase(),
+        &lang::uppercase(text),
         0.0,
         egui::TextFormat {
             font_id: egui::FontId::proportional(11.0),
@@ -266,7 +274,37 @@ pub fn muted(text: impl Into<String>) -> egui::RichText {
 
 /// `"2026-01-31"` style date for item metadata.
 pub fn short_date(t: &chrono::DateTime<chrono::Utc>) -> String {
-    t.format("%Y-%m-%d").to_string()
+    t.format(match lang::get() {
+        Lang::En => "%Y-%m-%d",
+        Lang::Tr => "%d.%m.%Y",
+    })
+    .to_string()
+}
+
+/// A small link to the other language. True if it was clicked.
+pub fn language_link(ui: &mut egui::Ui) -> bool {
+    let other = lang::get().other();
+    let clicked = ui
+        .add(egui::Button::new(muted(other.name()).small()).frame(false))
+        .clicked();
+    if clicked {
+        web::choose_language(other);
+    }
+    clicked
+}
+
+/// My deleted boxes, as the menu lists them.
+fn hear_trash(mut replies: MessageReader<ApiReply>, mut toggles: ResMut<UiToggles>, api: Res<Api>) {
+    for reply in replies.read() {
+        match reply {
+            ApiReply::Trash(Ok(boxes)) => toggles.trash = Some(boxes.clone()),
+            ApiReply::Trash(Err(_)) => toggles.trash_open = false,
+            ApiReply::BoxRestored(_) | ApiReply::BoxDeleted { .. } if toggles.trash_open => {
+                api.load_trash()
+            }
+            _ => {}
+        }
+    }
 }
 
 fn end_frame(
@@ -352,7 +390,7 @@ fn logo_and_menu(
             }
             let mut job = egui::text::LayoutJob::default();
             job.append(
-                "MENU",
+                t("MENU"),
                 0.0,
                 egui::TextFormat {
                     font_id: egui::FontId::proportional(12.0),
@@ -399,7 +437,7 @@ fn logo_and_menu(
                 .show(ui, |ui| {
                     ui.set_min_width(170.0);
                     if let Some(me) = &session.me {
-                        small_caps(ui, &format!("Keeper {}", me.display_name));
+                        small_caps(ui, &tf("Keeper {}", &[&me.display_name]));
                         ui.add_space(2.0);
                     }
                     let item = |ui: &mut egui::Ui, text: &str| {
@@ -410,21 +448,35 @@ fn logo_and_menu(
                         )
                         .clicked()
                     };
-                    if item(ui, "New memory box") {
+                    if item(ui, t("New memory box")) {
                         api.create_box(&editor::new_box_request(&room));
                         toggles.menu_open = false;
                     }
                     let friends = if toggles.people_open {
-                        "Hide friends"
+                        t("Hide friends")
                     } else {
-                        "Friends"
+                        t("Friends")
                     };
                     if item(ui, friends) {
                         toggles.people_open = !toggles.people_open;
                         toggles.menu_open = false;
                     }
+                    if item(ui, t("Recently deleted")) {
+                        toggles.trash_open = !toggles.trash_open;
+                        toggles.trash = None;
+                        if toggles.trash_open {
+                            api.load_trash();
+                        }
+                    }
+                    if toggles.trash_open {
+                        trash_ui(ui, toggles.trash.as_deref(), &api);
+                    }
                     ui.separator();
-                    if item(ui, "Log out") {
+                    let other = lang::get().other();
+                    if item(ui, other.name()) {
+                        web::choose_language(other);
+                    }
+                    if item(ui, t("Log out")) {
                         api.logout();
                         toggles.menu_open = false;
                     }
@@ -440,8 +492,56 @@ fn logo_and_menu(
     Ok(())
 }
 
-fn toasts(mut contexts: EguiContexts, mut toasts: ResMut<Toasts>, time: Res<Time>) -> Result {
+/// The boxes I deleted, in the menu.
+fn trash_ui(ui: &mut egui::Ui, boxes: Option<&[TrashedBox]>, api: &Api) {
+    let Some(boxes) = boxes else {
+        ui.spinner();
+        return;
+    };
+    if boxes.is_empty() {
+        ui.label(muted(t("No deleted boxes")).small());
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .max_height(180.0)
+        .show(ui, |ui| {
+            for b in boxes {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(&b.name).truncate())
+                        .on_hover_text(tf("Deleted on {}", &[&short_date(&b.deleted_at)]));
+                    if ui.small_button(t("Put back")).clicked() {
+                        api.restore_box(b.id);
+                    }
+                });
+            }
+        });
+    ui.label(muted(kept_for()).small());
+}
+
+/// How long deleted things are kept.
+pub fn kept_for() -> String {
+    tf(
+        "Kept for {} days",
+        &[&storykeep_shared::limits::TRASH_DAYS],
+    )
+}
+
+fn toasts(
+    mut contexts: EguiContexts,
+    mut toasts: ResMut<Toasts>,
+    time: Res<Time>,
+    api: Res<Api>,
+) -> Result {
     const LIFETIME: f32 = 5.0;
+    /// Longer with something to click.
+    const UNDO_LIFETIME: f32 = 9.0;
+    let life = |undo: &Option<Undo>| {
+        if undo.is_some() {
+            UNDO_LIFETIME
+        } else {
+            LIFETIME
+        }
+    };
     if toasts.list.is_empty() {
         return Ok(());
     }
@@ -453,7 +553,7 @@ fn toasts(mut contexts: EguiContexts, mut toasts: ResMut<Toasts>, time: Res<Time
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             for (i, toast) in toasts.list.iter().enumerate() {
-                let fade = ((LIFETIME - toast.age) / 0.4).clamp(0.0, 1.0);
+                let fade = ((life(&toast.undo) - toast.age) / 0.4).clamp(0.0, 1.0);
                 let color = if toast.error {
                     palette::ERROR
                 } else {
@@ -469,13 +569,26 @@ fn toasts(mut contexts: EguiContexts, mut toasts: ResMut<Toasts>, time: Res<Time
                     .inner_margin(egui::Margin::symmetric(16, 9));
                 let response = frame
                     .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(&toast.text).color(color.gamma_multiply(fade)),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&toast.text).color(color.gamma_multiply(fade)),
+                            );
+                            if let Some(undo) = toast.undo
+                                && ui.button(t("Undo")).clicked()
+                            {
+                                match undo {
+                                    Undo::Box(id) => api.restore_box(id),
+                                    Undo::Item { box_id, item_id } => {
+                                        api.restore_item(box_id, item_id)
+                                    }
+                                }
+                                dismissed = Some(i);
+                            }
+                        });
                     })
-                    .response
-                    .interact(egui::Sense::click());
-                if response.clicked() {
+                    .response;
+                // (A click sense over the whole toast would take the button's clicks.)
+                if toast.undo.is_none() && response.interact(egui::Sense::click()).clicked() {
                     dismissed = Some(i);
                 }
             }
@@ -486,7 +599,7 @@ fn toasts(mut contexts: EguiContexts, mut toasts: ResMut<Toasts>, time: Res<Time
     for t in &mut toasts.list {
         t.age += dt;
     }
-    toasts.list.retain(|t| t.age < LIFETIME);
+    toasts.list.retain(|t| t.age < life(&t.undo));
     ctx.request_repaint();
     Ok(())
 }
@@ -502,7 +615,7 @@ fn boot_overlay(mut contexts: EguiContexts, state: Res<State<AppState>>) -> Resu
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().color(palette::CREAM));
                 ui.label(
-                    egui::RichText::new("Opening your keepsakes\u{2026}").color(palette::CREAM),
+                    egui::RichText::new(t("Opening your keepsakes\u{2026}")).color(palette::CREAM),
                 );
             });
         });

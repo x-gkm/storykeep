@@ -44,6 +44,8 @@ struct Inner {
     tickets: HashMap<String, Ticket>,
     /// The box open in each socket's tab: client id → (user, box).
     viewing: HashMap<Uuid, (Uuid, Uuid)>,
+    /// Counts the changes to `viewing`.
+    viewing_version: u64,
 }
 
 /// The open event sockets, by user.
@@ -107,6 +109,7 @@ impl Events {
     pub fn unsubscribe(&self, user_id: Uuid, client_id: Uuid) -> Option<Uuid> {
         let mut inner = self.lock();
         let open = inner.viewing.remove(&client_id).map(|(_, b)| b);
+        inner.viewing_version += 1;
         if let Some(subs) = inner.by_user.get_mut(&user_id) {
             subs.retain(|s| s.client_id != client_id);
             if subs.is_empty() {
@@ -129,6 +132,7 @@ impl Events {
         if !subs.iter().any(|s| s.client_id == client_id) {
             return None;
         }
+        inner.viewing_version += 1;
         let old = match box_id {
             Some(b) => inner.viewing.insert(client_id, (user_id, b)),
             None => inner.viewing.remove(&client_id),
@@ -136,10 +140,11 @@ impl Events {
         Some(old.map(|(_, b)| b))
     }
 
-    /// Who has which box open: (box, user) pairs, each once.
-    pub fn viewing(&self) -> HashSet<(Uuid, Uuid)> {
+    /// Who has which box open: (box, user) pairs, each once, and the version of that.
+    pub fn viewing(&self) -> (u64, HashSet<(Uuid, Uuid)>) {
         let inner = self.lock();
-        inner.viewing.values().map(|&(u, b)| (b, u)).collect()
+        let pairs = inner.viewing.values().map(|&(u, b)| (b, u)).collect();
+        (inner.viewing_version, pairs)
     }
 
     /// Closes every socket opened with this session (logout).
@@ -206,10 +211,10 @@ mod tests {
         // Somebody else's socket, or none.
         assert!(events.set_viewing(Uuid::new_v4(), tab, Some(a)).is_none());
         assert!(events.set_viewing(user, Uuid::new_v4(), Some(a)).is_none());
-        assert_eq!(events.viewing(), HashSet::from([(b, user)]));
+        assert_eq!(events.viewing().1, HashSet::from([(b, user)]));
         events.end_session(&[1]);
         assert_eq!(events.unsubscribe(user, tab), Some(b));
-        assert!(events.viewing().is_empty());
+        assert!(events.viewing().1.is_empty());
     }
 
     #[test]

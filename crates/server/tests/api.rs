@@ -1832,8 +1832,10 @@ async fn who_has_a_box_open() {
 
     let r = open(&friend, &friend_tab, b.id);
     let here: Vec<BoxPresence> = friend.send(r).await.expect(S::OK).json();
+    let version = here[0].version;
     let fred = BoxPresence {
         box_id: b.id,
+        version,
         users: vec![PublicUser {
             id: friend_me.id,
             display_name: "fred".into(),
@@ -1846,11 +1848,9 @@ async fn who_has_a_box_open() {
 
     // Closing the tab takes them out.
     drop(friend_ws);
-    assert_eq!(
-        next_event(&mut owner_ws).await,
-        ServerEvent::Presence(BoxPresence {
-            box_id: b.id,
-            users: vec![],
-        })
-    );
+    let ServerEvent::Presence(gone) = next_event(&mut owner_ws).await else {
+        panic!("no presence");
+    };
+    assert_eq!((gone.box_id, gone.users.len()), (b.id, 0));
+    assert!(gone.version > version);
 }

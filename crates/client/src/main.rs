@@ -25,6 +25,9 @@ mod editor;
 mod images;
 #[cfg(target_arch = "wasm32")]
 mod items;
+#[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod lang;
 #[cfg(target_arch = "wasm32")]
 mod live;
 #[cfg(target_arch = "wasm32")]
@@ -33,6 +36,8 @@ mod model;
 mod panels;
 #[cfg(target_arch = "wasm32")]
 mod people;
+#[cfg(target_arch = "wasm32")]
+mod presence;
 #[cfg(target_arch = "wasm32")]
 mod scene;
 #[cfg(target_arch = "wasm32")]
@@ -50,6 +55,7 @@ fn main() {
     use bevy::prelude::*;
 
     console_error_panic_hook::set_once();
+    web::restore_language();
 
     App::new()
         .add_plugins(
@@ -90,6 +96,7 @@ fn main() {
             panels::PanelsPlugin,
             people::PeoplePlugin,
         ))
+        .add_plugins(presence::PresencePlugin)
         .run();
 }
 

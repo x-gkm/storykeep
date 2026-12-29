@@ -5,10 +5,11 @@ use bevy_egui::{EguiContext, egui};
 use storykeep_shared::{LoginRequest, RegisterRequest, limits};
 
 use crate::api::{Api, ApiReply};
+use crate::lang::{t, tf};
 use crate::panels::{PanelContext, PanelKind, PanelPass, PanelPlacement, Panels, card, panel_ctx};
 use crate::scene::LOGIN_CARD;
 use crate::state::{AppState, Session, Toasts};
-use crate::ui::{field_label, muted, palette, primary_button, small_caps, title};
+use crate::ui::{field_label, muted, palette, language_link, primary_button, small_caps, title};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -65,7 +66,7 @@ fn handle_auth_replies(
                 }
                 Err(e) => {
                     if !e.is_unauthorized() {
-                        toasts.error(format!("Could not reach the server: {e}"));
+                        toasts.error(tf("Could not reach the server: {}", &[e]));
                     }
                     next.set(AppState::Login);
                 }
@@ -76,7 +77,7 @@ fn handle_auth_replies(
                     Ok(me) => {
                         form.error = None;
                         form.password.clear();
-                        toasts.info(format!("Welcome, {}!", me.display_name));
+                        toasts.info(tf("Welcome, {}!", &[&me.display_name]));
                         session.me = Some(me.clone());
                         next.set(AppState::Room);
                     }
@@ -100,34 +101,32 @@ fn validate(form: &AuthForm) -> Option<String> {
     let len = |s: &str| s.trim().chars().count();
     let user = len(&form.username);
     if !(limits::USERNAME_MIN..=limits::USERNAME_MAX).contains(&user) {
-        return Some(format!(
+        return Some(tf(
             "Username must be {}\u{2013}{} characters",
-            limits::USERNAME_MIN,
-            limits::USERNAME_MAX
+            &[&limits::USERNAME_MIN, &limits::USERNAME_MAX],
         ));
     }
     let pw = form.password.chars().count();
     if form.tab == Tab::Register {
         if !(limits::PASSWORD_MIN..=limits::PASSWORD_MAX).contains(&pw) {
-            return Some(format!(
+            return Some(tf(
                 "Password must be at least {} characters",
-                limits::PASSWORD_MIN
+                &[&limits::PASSWORD_MIN],
             ));
         }
         let display = len(&form.display_name);
         if display == 0 || display > limits::DISPLAY_NAME_MAX {
-            return Some("Please choose a display name".into());
+            return Some(t("Please choose a display name").into());
         }
         let find = len(&form.find_name);
         if !(limits::FIND_NAME_MIN..=limits::FIND_NAME_MAX).contains(&find) {
-            return Some(format!(
+            return Some(tf(
                 "Find name must be {}\u{2013}{} characters",
-                limits::FIND_NAME_MIN,
-                limits::FIND_NAME_MAX
+                &[&limits::FIND_NAME_MIN, &limits::FIND_NAME_MAX],
             ));
         }
     } else if pw == 0 {
-        return Some("Please enter your password".into());
+        return Some(t("Please enter your password").into());
     }
     None
 }
@@ -199,39 +198,42 @@ fn auth_card(
     card(&ctx, &mut panels, PanelKind::Auth, |ui| {
         let f = &mut *form;
         let (heading, sub) = match f.tab {
-            Tab::Login => ("Welcome back, Keeper", "Open your memory boxes"),
-            Tab::Register => ("Welcome to Your Memory Box", "Become a keeper of stories"),
+            Tab::Login => (t("Welcome back, Keeper"), t("Open your memory boxes")),
+            Tab::Register => (
+                t("Welcome to Your Memory Box"),
+                t("Become a keeper of stories"),
+            ),
         };
         title(ui, heading);
         small_caps(ui, sub);
         ui.add_space(10.0);
 
         let mut enter = false;
-        let r = field(ui, "Username", &mut f.username, false, "your login name");
+        let r = field(ui, t("Username"), &mut f.username, false, t("your login name"));
         enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.add_space(2.0);
-        let r = field(ui, "Password", &mut f.password, true, "");
+        let r = field(ui, t("Password"), &mut f.password, true, "");
         enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if f.tab == Tab::Register {
             ui.add_space(2.0);
             let r = field(
                 ui,
-                "Display Name *",
+                t("Display Name *"),
                 &mut f.display_name,
                 false,
-                "what friends see",
+                t("what friends see"),
             );
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(2.0);
             let r = field(
                 ui,
-                "Find Name *",
+                t("Find Name *"),
                 &mut f.find_name,
                 false,
-                "a name only friends would know",
+                t("a name only friends would know"),
             );
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.label(muted("Friends connect with you by typing your find name exactly.").small());
+            ui.label(muted(t("Friends connect with you by typing your find name exactly.")).small());
         }
 
         if let Some(err) = &f.error {
@@ -241,8 +243,8 @@ fn auth_card(
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let other = match f.tab {
-                Tab::Login => "Create an account",
-                Tab::Register => "I have an account",
+                Tab::Login => t("Create an account"),
+                Tab::Register => t("I have an account"),
             };
             if ui.button(other).clicked() {
                 f.tab = match f.tab {
@@ -253,8 +255,8 @@ fn auth_card(
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = match f.tab {
-                    Tab::Login => "Open My Memory Boxes",
-                    Tab::Register => "Save & Continue to My Boxes",
+                    Tab::Login => t("Open My Memory Boxes"),
+                    Tab::Register => t("Save & Continue to My Boxes"),
                 };
                 if ui.add_enabled(!f.busy, primary_button(label)).clicked() {
                     enter = true;
@@ -266,6 +268,10 @@ fn auth_card(
         });
         if enter {
             submit(f, &api);
+        }
+        ui.add_space(6.0);
+        if language_link(ui) {
+            f.error = None;
         }
     });
 }

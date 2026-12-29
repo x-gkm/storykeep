@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::api::{Api, ApiReply};
 use crate::editor::PendingSaves;
+use crate::lang::{t, tf};
 
 #[derive(States, Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppState {
@@ -72,6 +73,15 @@ pub struct Toast {
     pub text: String,
     pub error: bool,
     pub age: f32,
+    /// Offers to take it back.
+    pub undo: Option<Undo>,
+}
+
+/// Putting back what was just deleted.
+#[derive(Clone, Copy)]
+pub enum Undo {
+    Box(Uuid),
+    Item { box_id: Uuid, item_id: Uuid },
 }
 
 #[derive(Resource, Default)]
@@ -81,20 +91,27 @@ pub struct Toasts {
 
 impl Toasts {
     pub fn info(&mut self, text: impl Into<String>) {
-        self.push(text.into(), false);
+        self.push(text.into(), false, None);
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
-        self.push(text.into(), true);
+        self.push(text.into(), true, None);
     }
 
-    fn push(&mut self, text: String, error: bool) {
+    /// Something was deleted, and can be put back.
+    pub fn deleted(&mut self, text: impl Into<String>, undo: Undo) {
+        self.push(text.into(), false, Some(undo));
+    }
+
+    fn push(&mut self, text: String, error: bool, undo: Option<Undo>) {
         // Collapse repeats (e.g. the same network error from several requests).
-        self.list.retain(|t| t.text != text);
+        self.list
+            .retain(|t| t.text != text || (undo.is_some() && t.undo.is_some()));
         self.list.push(Toast {
             text,
             error,
             age: 0.0,
+            undo,
         });
         if self.list.len() > 5 {
             self.list.remove(0);
@@ -151,7 +168,7 @@ fn handle_session_expired(
         .read()
         .any(|r| matches!(r, ApiReply::SessionExpired));
     if expired && *state.get() == AppState::Room {
-        toasts.error("Your session has ended. Please log in again.");
+        toasts.error(t("Your session has ended. Please log in again."));
         next.set(AppState::Login);
     }
 }
@@ -177,20 +194,21 @@ fn handle_room_replies(
                         for b in &mut boxes {
                             let Some(old) = room.get(b.id) else {
                                 if !first && b.role != BoxRole::Owner {
-                                    toasts.info(format!(
+                                    toasts.info(tf(
                                         "{} shared \u{201c}{}\u{201d} with you: you {}",
-                                        b.owner.display_name,
-                                        b.name,
-                                        crate::people::may(b.role)
+                                        &[
+                                            &b.owner.display_name,
+                                            &b.name,
+                                            &crate::people::may(b.role),
+                                        ],
                                     ));
                                 }
                                 continue;
                             };
                             if old.role != b.role {
-                                toasts.info(format!(
+                                toasts.info(tf(
                                     "In \u{201c}{}\u{201d} you now {}",
-                                    b.name,
-                                    crate::people::may(b.role)
+                                    &[&b.name, &crate::people::may(b.role)],
                                 ));
                             }
                             // An edit not saved yet is newer than the server's copy.
@@ -205,7 +223,7 @@ fn handle_room_replies(
                             selection.selected = None;
                         }
                     }
-                    Err(e) => toasts.error(format!("Could not load your boxes: {e}")),
+                    Err(e) => toasts.error(tf("Could not load your boxes: {}", &[e])),
                 }
             }
             ApiReply::BoxCreated(result) => match result {
@@ -218,9 +236,9 @@ fn handle_room_replies(
                         .unwrap_or(room.boxes.len());
                     room.boxes.insert(at, b.clone());
                     selection.selected = Some(b.id);
-                    toasts.info(format!("Created \u{201c}{}\u{201d}", b.name));
+                    toasts.info(tf("Created \u{201c}{}\u{201d}", &[&b.name]));
                 }
-                Err(e) => toasts.error(format!("Could not create the box: {e}")),
+                Err(e) => toasts.error(tf("Could not create the box: {}", &[e])),
             },
             ApiReply::BoxDeleted { id, result } => match result {
                 Ok(()) => {
@@ -228,9 +246,16 @@ fn handle_room_replies(
                     if selection.selected == Some(*id) {
                         selection.selected = None;
                     }
-                    toasts.info("Box deleted");
+                    toasts.deleted(t("Box deleted"), Undo::Box(*id));
                 }
-                Err(e) => toasts.error(format!("Could not delete the box: {e}")),
+                Err(e) => toasts.error(tf("Could not delete the box: {}", &[e])),
+            },
+            ApiReply::BoxRestored(result) => match result {
+                Ok(b) => {
+                    toasts.info(tf("\u{201c}{}\u{201d} is back on your table", &[&b.name]));
+                    api.load_boxes();
+                }
+                Err(e) => toasts.error(tf("Could not put it back: {}", &[e])),
             },
             ApiReply::BoxLeft { id, result } => match result {
                 Ok(()) => {
@@ -238,13 +263,16 @@ fn handle_room_replies(
                     if selection.selected == Some(*id) {
                         selection.selected = None;
                     }
-                    toasts.info("Box taken off your table");
+                    toasts.info(t("Box taken off your table"));
                 }
-                Err(e) => toasts.error(format!("Could not remove the box: {e}")),
+                Err(e) => toasts.error(tf("Could not remove the box: {}", &[e])),
             },
             ApiReply::BoxPlaced { id, result: Err(e) } => {
-                let name = room.get(*id).map_or("the box", |b| b.name.as_str());
-                toasts.error(format!("Could not remember where {name} stands: {e}"));
+                let name = room.get(*id).map_or("?", |b| b.name.as_str());
+                toasts.error(tf(
+                    "Could not remember where \u{201c}{}\u{201d} stands: {}",
+                    &[&name, e],
+                ));
             }
             // Boxes came or went (or were moved, in another tab of mine).
             ApiReply::Live(ServerEvent::Boxes) => api.load_boxes(),

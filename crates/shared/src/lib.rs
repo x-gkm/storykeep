@@ -688,6 +688,9 @@ pub struct PresenceRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxPresence {
     pub box_id: Uuid,
+    /// Grows with every change: answers and events can overtake each other, and the
+    /// highest one is right. Starts over with the server (and so with the socket).
+    pub version: u64,
     pub users: Vec<PublicUser>,
 }
 

@@ -2,6 +2,7 @@
 //!
 //! Everything here is `async` + `!Send` and is driven by `wasm_bindgen_futures::spawn_local`.
 
+use crate::lang::{t, tf};
 use storykeep_shared::{ALLOWED_IMAGE_TYPES, ApiError, CLIENT_ID_HEADER, MAX_IMAGE_BYTES};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
@@ -57,6 +58,35 @@ pub enum Body {
     Empty,
     Json(String),
     Form(FormData),
+}
+
+/// Where the chosen language is remembered in this browser.
+const LANGUAGE_KEY: &str = "storykeep-language";
+
+/// The language chosen here before, else the browser's own.
+pub fn restore_language() {
+    use crate::lang::{Lang, set};
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let saved = window
+        .local_storage()
+        .ok()
+        .flatten()
+        .and_then(|s| s.get_item(LANGUAGE_KEY).ok().flatten());
+    let code = saved.or_else(|| window.navigator().language());
+    set(if code.is_some_and(|c| c.starts_with("tr")) {
+        Lang::Tr
+    } else {
+        Lang::En
+    });
+}
+
+pub fn choose_language(lang: crate::lang::Lang) {
+    crate::lang::set(lang);
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item(LANGUAGE_KEY, lang.code());
+    }
 }
 
 thread_local! {
@@ -117,11 +147,11 @@ pub async fn fetch(method: &str, path: &str, body: Body) -> Result<Response, Htt
     let status = response.status();
     let text = response_text(&response).await.unwrap_or_default();
     let message = serde_json::from_str::<ApiError>(&text)
-        .map(|e| e.message)
+        .map(|e| crate::lang::server(&e.message))
         .unwrap_or_else(|_| match status {
-            401 => "Not logged in".to_owned(),
-            502..=504 => "Server is unreachable".to_owned(),
-            _ => format!("Request failed (HTTP {status})"),
+            401 => t("Not logged in").to_owned(),
+            502..=504 => t("Server is unreachable").to_owned(),
+            _ => tf("Request failed (HTTP {})", &[&status]),
         });
     Err(HttpFailure { status, message })
 }
@@ -403,15 +433,17 @@ pub fn render_sepia_photo(seed: u32) -> Result<Vec<u8>, String> {
 pub fn check_image_file(file: &File) -> Result<(), String> {
     let size = file.size() as usize;
     if size > MAX_IMAGE_BYTES {
-        return Err(format!(
-            "Image is too large ({:.1} MiB, max {} MiB)",
-            size as f64 / (1024.0 * 1024.0),
-            MAX_IMAGE_BYTES / (1024 * 1024)
+        return Err(tf(
+            "Image is too large ({} MiB, max {} MiB)",
+            &[
+                &format!("{:.1}", size as f64 / (1024.0 * 1024.0)),
+                &(MAX_IMAGE_BYTES / (1024 * 1024)),
+            ],
         ));
     }
     let ty = file.type_();
     if !ty.is_empty() && !ALLOWED_IMAGE_TYPES.contains(&ty.as_str()) {
-        return Err(format!("Unsupported image type {ty}"));
+        return Err(tf("Unsupported image type {}", &[&ty]));
     }
     Ok(())
 }

@@ -62,7 +62,7 @@ impl PanelKind {
             PanelKind::Auth => Vec2::new(460.0, 760.0),
             // Only its Customize tab scrolls.
             PanelKind::Box => Vec2::new(440.0, 700.0),
-            PanelKind::Item => Vec2::new(380.0, 560.0),
+            PanelKind::Item => Vec2::new(380.0, 720.0),
             // Room for the lists of people to grow to `people::LISTS_MAX_HEIGHT`.
             PanelKind::People => Vec2::new(360.0, 720.0),
             PanelKind::Welcome => Vec2::new(400.0, 320.0),

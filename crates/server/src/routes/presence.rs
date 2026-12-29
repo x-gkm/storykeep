@@ -38,7 +38,7 @@ async fn set(state: AppState, sess: Session, req: PresenceRequest) -> AppResult<
             announce(&state, id).await?;
         }
     }
-    let open = state.events.viewing();
+    let (_, open) = state.events.viewing();
     let ids: Vec<Uuid> = open.iter().map(|(b, _)| *b).collect();
     let mine = sqlx::query_scalar!(
         r#"SELECT b.id FROM memory_boxes b
@@ -60,9 +60,8 @@ async fn set(state: AppState, sess: Session, req: PresenceRequest) -> AppResult<
 /// The box's members, and those of them who have it open.
 async fn who(state: &AppState, box_id: Uuid) -> AppResult<(Vec<Uuid>, BoxPresence)> {
     let members = boxes::members(&state.db, box_id).await?;
-    let here: Vec<Uuid> = state
-        .events
-        .viewing()
+    let (version, open) = state.events.viewing();
+    let here: Vec<Uuid> = open
         .into_iter()
         .filter(|(b, u)| *b == box_id && members.contains(u))
         .map(|(_, u)| u)
@@ -77,7 +76,14 @@ async fn who(state: &AppState, box_id: Uuid) -> AppResult<(Vec<Uuid>, BoxPresenc
         .fetch_all(&state.db)
         .await?;
     }
-    Ok((members, BoxPresence { box_id, users }))
+    Ok((
+        members,
+        BoxPresence {
+            box_id,
+            version,
+            users,
+        },
+    ))
 }
 
 /// Tells everybody with the box on their table who has it open.

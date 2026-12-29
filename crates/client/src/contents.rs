@@ -495,7 +495,7 @@ fn note_texture(
             Some(handle)
         }
         Err(e) => {
-            toasts.error(format!("Could not draw a note: {e}"));
+            toasts.error(crate::lang::tf("Could not draw a note: {}", &[&e]));
             None
         }
     }

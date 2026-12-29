@@ -4,7 +4,8 @@
 use bevy::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use storykeep_shared::{
-       BoxDetail, BoxItem, BoxPlacement, BoxRole, ConnectRequest, Connection, CreateBoxRequest,
+       BoxDetail, BoxItem, BoxPlacement, BoxPresence, BoxRole, CommentRequest, PresenceRequest,
+    TrashedBox, TrashedItem, ConnectRequest, Connection, CreateBoxRequest,
     CreateItemRequest, ImageInfo, ItemTransform, LoginRequest, Me, MemoryBox, PublicUser,
     RegisterRequest, ServerEvent, ShareRequest, UpdateBoxRequest, UpdateItemRequest,
 };
@@ -73,7 +74,28 @@ pub enum ApiReply {
         item_id: Uuid,
         result: ApiResult<()>,
     },
-    /// An item was moved (`PUT …/transform`).
+    /// An item was given a comment, or lost one.
+    ItemCommented {
+        box_id: Uuid,
+        result: ApiResult<BoxItem>,
+    },
+    /// A deleted item is back in its box.
+    ItemRestored {
+        box_id: Uuid,
+        result: ApiResult<BoxItem>,
+    },
+    /// The deleted items of a box that I can put back.
+    BoxTrash {
+        box_id: Uuid,
+        result: ApiResult<Vec<TrashedItem>>,
+    },
+    /// My deleted boxes.
+    Trash(ApiResult<Vec<TrashedBox>>),
+    BoxRestored(ApiResult<MemoryBox>),
+    /// Who has which of my boxes open.
+    Presence(ApiResult<Vec<BoxPresence>>),
+
+    /// An item was moved (`PUT …/transform`) or given a heart.
     ItemPlaced {
         box_id: Uuid,
         result: ApiResult<BoxItem>,
@@ -102,6 +124,8 @@ pub enum ApiReply {
 
     /// Somebody (or I, in another tab) changed something (see `live`).
     Live(ServerEvent),
+    /// The live socket is open and requests carry its id.
+    LiveConnected,
     /// The live socket is back after dropping: events may have been missed, so
     /// everything shown is fetched again.
     LiveReconnected,
@@ -363,6 +387,92 @@ impl Api {
                 item_id,
                 result,
             },
+        );
+    }
+
+    /// Gives an item my heart, or takes it back.
+    pub fn heart_item(&self, box_id: Uuid, item_id: Uuid, on: bool) {
+        self.spawn(
+            if on { "PUT" } else { "DELETE" },
+            format!("/api/boxes/{box_id}/items/{item_id}/heart"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::ItemPlaced { box_id, result },
+        );
+    }
+
+    pub fn comment_item(&self, box_id: Uuid, item_id: Uuid, body: String) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{box_id}/items/{item_id}/comments"),
+            json(&CommentRequest { body }),
+            Auth::Required,
+            move |result| ApiReply::ItemCommented { box_id, result },
+        );
+    }
+
+    pub fn delete_comment(&self, box_id: Uuid, item_id: Uuid, comment: Uuid) {
+        self.spawn(
+            "DELETE",
+            format!("/api/boxes/{box_id}/items/{item_id}/comments/{comment}"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::ItemPlaced { box_id, result },
+        );
+    }
+
+    // --- deleted things ---------------------------------------------------------------
+
+    pub fn load_box_trash(&self, box_id: Uuid) {
+        self.spawn(
+            "GET",
+            format!("/api/boxes/{box_id}/trash"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::BoxTrash { box_id, result },
+        );
+    }
+
+    pub fn restore_item(&self, box_id: Uuid, item_id: Uuid) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{box_id}/items/{item_id}/restore"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::ItemRestored { box_id, result },
+        );
+    }
+
+    pub fn load_trash(&self) {
+        self.spawn(
+            "GET",
+            "/api/trash".into(),
+            Body::Empty,
+            Auth::Required,
+            ApiReply::Trash,
+        );
+    }
+
+    pub fn restore_box(&self, id: Uuid) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{id}/restore"),
+            Body::Empty,
+            Auth::Required,
+            ApiReply::BoxRestored,
+        );
+    }
+
+    // --- presence ---------------------------------------------------------------------
+
+    /// Tells the others which box is open here.
+    pub fn set_presence(&self, box_id: Option<Uuid>) {
+        self.spawn(
+            "PUT",
+            "/api/presence".into(),
+            json(&PresenceRequest { box_id }),
+            Auth::Required,
+            ApiReply::Presence,
         );
     }
 

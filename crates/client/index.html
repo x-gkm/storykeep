@@ -52,6 +52,14 @@
     <canvas id="storykeep" data-loading tabindex="0" oncontextmenu="return false"></canvas>
     <div id="loading">opening storykeep&hellip;</div>
     <script>
+      // The same choice as `web::restore_language`.
+      try {
+        const lang = localStorage.getItem("storykeep-language") || navigator.language || "en";
+        if (lang.startsWith("tr")) {
+          document.documentElement.lang = "tr";
+          document.getElementById("loading").textContent = "storykeep a\u00e7\u0131l\u0131yor\u2026";
+        }
+      } catch (e) { /* no storage: English */ }
       // Zooming is for the scene, not the page. Ctrl + wheel, which is also how browsers
       // report a trackpad pinch, would scale the whole page; Safari has gesture events.
       (function () {

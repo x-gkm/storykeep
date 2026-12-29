@@ -14,6 +14,7 @@ use storykeep_shared::{Appearance, BoxDims, BoxPlacement, BoxRole, BoxStyle, Mem
 use uuid::Uuid;
 
 use crate::api::Api;
+use crate::lang::tf;
 use crate::camera::{
     CameraControl, CameraInput, FocusCamera, OrbitCamera, PAN_LIMIT, wheel_lines,
 };
@@ -1008,6 +1009,8 @@ fn name_tags(
     entities: Res<BoxEntities>,
     camera: Single<(&Camera, &GlobalTransform), With<OrbitCamera>>,
     roots: Query<&GlobalTransform, With<BoxRoot>>,
+    presence: Res<crate::presence::Presence>,
+    session: Res<crate::state::Session>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     let painter = ctx.layer_painter(egui::LayerId::background());
@@ -1047,7 +1050,12 @@ fn name_tags(
         let emphasized = selection.hovered == Some(b.id);
         let mut text = b.name.clone();
         if b.role != BoxRole::Owner {
-            text.push_str(&format!("  \u{00b7} from {}", b.owner.display_name));
+            text.push_str("  \u{00b7} ");
+            text.push_str(&tf("from {}", &[&b.owner.display_name]));
+        }
+        if let Some(here) = presence.line(b.id, &session) {
+            text.push_str("  \u{00b7} ");
+            text.push_str(&here);
         }
         let font = egui::FontId::new(
             if emphasized { 19.0 } else { 17.0 },

@@ -18,6 +18,7 @@ use crate::api::{Api, ApiReply};
 use crate::boxes::{BoxEntities, BoxLayout, approach, box_view, dims_of};
 use crate::camera::{OrbitCamera, apply_camera};
 use crate::items::{self, ItemsUi};
+use crate::lang::{t, tf};
 use crate::panels::{
     self, PanelContext, PanelKind, PanelPass, PanelPlacement, Panels, card, panel_ctx,
 };
@@ -198,7 +199,7 @@ fn handle_save_replies(
                 }
             }
             Err(e) => {
-                toasts.error(format!("Could not save the box: {e}"));
+                toasts.error(tf("Could not save the box: {}", &[e]));
                 // Not allowed any more, or gone: show what is really there.
                 if matches!(e.status, 403 | 404) {
                     pending.dirty.remove(id);
@@ -252,7 +253,7 @@ pub fn new_box_request(room: &Room) -> CreateBoxRequest {
         .filter(|b| b.role == BoxRole::Owner)
         .count();
     CreateBoxRequest {
-        name: format!("Memory box {}", n + 1),
+        name: tf("Memory box {}", &[&(n + 1)]),
         style: BoxStyle::ALL[n % BoxStyle::ALL.len()],
         appearance: Appearance {
             base_color: TINTS[n % TINTS.len()],
@@ -475,6 +476,7 @@ fn box_card(
     mut sharing_ui: SharingUi,
     api: Res<Api>,
     session: Res<Session>,
+    presence: Res<crate::presence::Presence>,
     time: Res<Time>,
 ) {
     if !panels.is_shown(PanelKind::Box) {
@@ -508,7 +510,7 @@ fn box_card(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if ui
                     .add(egui::Button::new("\u{00d7}").frame(false))
-                    .on_hover_text("Close the box")
+                    .on_hover_text(t("Close the box"))
                     .clicked()
                 {
                     close = true;
@@ -516,27 +518,34 @@ fn box_card(
             });
         });
         let subtitle = if is_owner {
-            "Your memory box".to_owned()
+            t("Your memory box").to_owned()
         } else {
-            format!(
+            tf(
                 "Shared by {} \u{00b7} {}",
-                original.owner.display_name,
-                original.role.label()
+                &[&original.owner.display_name, &t(original.role.label())],
             )
         };
         ui.horizontal(|ui| {
             small_caps(ui, &subtitle);
             if pending.is_saving(id) {
-                ui.label(muted("saving\u{2026}").small());
+                ui.label(muted(t("saving\u{2026}")).small());
             }
         });
+        if let Some(here) = presence.line(id, &session) {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot.center(), 4.0, egui::Color32::from_rgb(92, 138, 72));
+                ui.label(egui::RichText::new(here).small());
+            });
+        }
         // Where it stands on my table (anyone with the box arranges their own table).
         ui.horizontal(|ui| {
-            ui.label(muted("Drag the box to move it \u{00b7} turn it by the brass knob").small());
+            ui.label(muted(t("Drag the box to move it \u{00b7} turn it by the brass knob")).small());
             if original.placement.is_some()
                 && ui
-                    .small_button("Back in line")
-                    .on_hover_text("Let the box find its own spot on the table")
+                    .small_button(t("Back in line"))
+                    .on_hover_text(t("Let the box find its own spot on the table"))
                     .clicked()
             {
                 place = Some(None);
@@ -547,10 +556,10 @@ fn box_card(
         if original.role.can_edit() {
             ui.horizontal(|ui| {
                 let e = &mut *editor;
-                ui.selectable_value(&mut e.tab, Tab::Add, "Add");
-                ui.selectable_value(&mut e.tab, Tab::Customize, "Customize");
+                ui.selectable_value(&mut e.tab, Tab::Add, t("Add"));
+                ui.selectable_value(&mut e.tab, Tab::Customize, t("Customize"));
                 if is_owner {
-                    ui.selectable_value(&mut e.tab, Tab::Sharing, "Share");
+                    ui.selectable_value(&mut e.tab, Tab::Sharing, t("Share"));
                 }
             });
         }
@@ -662,29 +671,29 @@ const PRESETS: [Preset; 5] = [
 
 /// Edits `b` in place; ranges mirror `Appearance::validate` exactly.
 fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api: &Api) {
-    section(ui, "Name");
+    section(ui, t("Name"));
     ui.add(
         egui::TextEdit::singleline(&mut b.name)
             .char_limit(limits::BOX_NAME_MAX)
             .desired_width(f32::INFINITY),
     );
     if b.name.trim().is_empty() {
-        ui.colored_label(palette::ERROR, "Give the box a name to save it");
+        ui.colored_label(palette::ERROR, t("Give the box a name to save it"));
     }
 
-    section(ui, "Style");
+    section(ui, t("Style"));
     ui.horizontal_wrapped(|ui| {
         for style in BoxStyle::ALL {
-            ui.selectable_value(&mut b.style, style, style.label());
+            ui.selectable_value(&mut b.style, style, t(style.label()));
         }
     });
 
     let a = &mut b.appearance;
-    section(ui, "Color & finish");
-    color_row(ui, "Base color", &mut a.base_color);
+    section(ui, t("Color & finish"));
+    color_row(ui, t("Base color"), &mut a.base_color);
     ui.horizontal_wrapped(|ui| {
         for p in &PRESETS {
-            if ui.small_button(p.name).clicked() {
+            if ui.small_button(t(p.name)).clicked() {
                 a.metallic = p.metallic;
                 a.roughness = p.roughness;
                 a.reflectance = p.reflectance;
@@ -692,18 +701,18 @@ fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api
             }
         }
     });
-    slider(ui, &mut a.metallic, 0.0..=1.0, "metallic");
-    slider(ui, &mut a.roughness, 0.089..=1.0, "roughness");
-    slider(ui, &mut a.reflectance, 0.0..=1.0, "reflectance");
-    slider(ui, &mut a.clearcoat, 0.0..=1.0, "clearcoat");
+    slider(ui, &mut a.metallic, 0.0..=1.0, t("metallic"));
+    slider(ui, &mut a.roughness, 0.089..=1.0, t("roughness"));
+    slider(ui, &mut a.reflectance, 0.0..=1.0, t("reflectance"));
+    slider(ui, &mut a.clearcoat, 0.0..=1.0, t("clearcoat"));
 
-    section(ui, "Glow");
-    color_row(ui, "Glow color", &mut a.emissive);
+    section(ui, t("Glow"));
+    color_row(ui, t("Glow color"), &mut a.emissive);
     ui.add(
         egui::Slider::new(&mut a.emissive_strength, 0.0..=50.0)
             .logarithmic(true)
             .smallest_positive(0.1)
-            .text("strength"),
+            .text(t("strength")),
     );
 
     if b.role != BoxRole::Owner {
@@ -713,21 +722,21 @@ fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api
     ui.separator();
     let id = b.id;
     if editor.confirm_delete == Some(id) {
-        ui.label(format!(
-            "Delete \u{201c}{}\u{201d} and everything inside it for good?",
-            b.name
+        ui.label(tf(
+            "Delete \u{201c}{}\u{201d} and everything inside it? You can put it back for {} days.",
+            &[&b.name, &limits::TRASH_DAYS],
         ));
         ui.horizontal(|ui| {
-            if ui.add(primary_button("Delete")).clicked() {
+            if ui.add(primary_button(t("Delete"))).clicked() {
                 api.delete_box(id);
                 editor.confirm_delete = None;
             }
-            if ui.button("Keep it").clicked() {
+            if ui.button(t("Keep it")).clicked() {
                 editor.confirm_delete = None;
             }
         });
     } else if ui
-        .button(egui::RichText::new("Delete this box\u{2026}").color(palette::ERROR))
+        .button(egui::RichText::new(t("Delete this box\u{2026}")).color(palette::ERROR))
         .clicked()
     {
         editor.confirm_delete = Some(id);
@@ -738,21 +747,21 @@ fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api
 fn leave_ui(ui: &mut egui::Ui, b: &MemoryBox, me: Uuid, editor: &mut EditorUi, api: &Api) {
     let id = b.id;
     if editor.confirm_delete == Some(id) {
-        ui.label(format!(
+        ui.label(tf(
             "Take \u{201c}{}\u{201d} off your table? {} keeps it and could share it again.",
-            b.name, b.owner.display_name
+            &[&b.name, &b.owner.display_name],
         ));
         ui.horizontal(|ui| {
-            if ui.add(primary_button("Remove")).clicked() {
+            if ui.add(primary_button(t("Remove"))).clicked() {
                 api.leave_box(id, me);
                 editor.confirm_delete = None;
             }
-            if ui.button("Keep it").clicked() {
+            if ui.button(t("Keep it")).clicked() {
                 editor.confirm_delete = None;
             }
         });
     } else if ui
-        .button(egui::RichText::new("Remove from my table\u{2026}").color(palette::ERROR))
+        .button(egui::RichText::new(t("Remove from my table\u{2026}")).color(palette::ERROR))
         .clicked()
     {
         editor.confirm_delete = Some(id);
@@ -793,17 +802,17 @@ fn welcome_card(
         return;
     };
     card(&ctx, &mut panels, PanelKind::Welcome, |ui| {
-        title(ui, "An Empty Table");
-        small_caps(ui, "Every story needs a keeper");
+        title(ui, t("An Empty Table"));
+        small_caps(ui, t("Every story needs a keeper"));
         ui.add_space(8.0);
-        ui.label(
+        ui.label(t(
             "Begin a memory box: a little tin for notes and photos you want to keep. \
-             You can share any box with friends, and it will sit on their table too.",
-        );
+             You can share any box with friends, and it will sit on their table too."
+        ));
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!*asked, primary_button("Begin a Memory Box"))
+                .add_enabled(!*asked, primary_button(t("Begin a Memory Box")))
                 .clicked()
             {
                 *asked = true;

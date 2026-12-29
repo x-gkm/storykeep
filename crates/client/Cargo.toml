@@ -87,6 +87,12 @@ web-sys = { version = "0.3", features = [
     "Location",
     "MessageEvent",
     "WebSocket",
+    "Navigator",
+    "Storage",
 ] }
 async-channel = "2"
 console_error_panic_hook = "0.1"
+
+# For the native test that every text has a translation (`lang.rs`).
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+storykeep-shared.workspace = true

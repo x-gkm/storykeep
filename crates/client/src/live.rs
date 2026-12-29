@@ -167,7 +167,8 @@ async fn run(
                                     SocketEvent::Text(text) => {
                                         match serde_json::from_str::<ServerEvent>(&text) {
                                             Ok(ServerEvent::Hello { client_id }) => {
-                                                web::set_client_id(Some(client_id))
+                                                web::set_client_id(Some(client_id));
+                                                let _ = replies.send(ApiReply::LiveConnected).await;
                                             }
                                             Ok(event) => {
                                                 let _ = replies.send(ApiReply::Live(event)).await;
