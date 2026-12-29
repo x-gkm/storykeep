@@ -753,11 +753,16 @@ fn pose_cards(
         } else {
             Visibility::Hidden
         };
-        for part in [card.outline, card.knob] {
+        let knob = if b.role.can_add() {
+            marks
+        } else {
+            Visibility::Hidden
+        };
+        for (part, vis) in [(card.outline, marks), (card.knob, knob)] {
             if let Ok(mut v) = parts.get_mut(part)
-                && *v != marks
+                && *v != vis
             {
-                *v = marks;
+                *v = vis;
             }
         }
         // Only the open box's contents can be picked up; on a shut box the pointer goes
@@ -953,6 +958,10 @@ fn start_grab(
     ) else {
         return;
     };
+    // Whoever may only look can pick things up to read them, but not move them.
+    if !b.role.can_add() {
+        return;
+    }
     let area = face_area(b, start.surface);
     // Where it is shown (it may be shrunk to fit its face).
     let shown = fit_in_box(start, card.size, area);

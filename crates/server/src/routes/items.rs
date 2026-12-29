@@ -3,8 +3,8 @@
 use chrono::{DateTime, Utc};
 use sqlx::{PgExecutor, types::Json};
 use storykeep_shared::{
-    BoxItem, BoxRole, CreateItemRequest, ImageInfo, ItemContent, ItemTransform, PublicUser,
-    ServerEvent, UpdateItemRequest,
+    BoxItem, CreateItemRequest, ImageInfo, ItemContent, ItemTransform, PublicUser, ServerEvent,
+    UpdateItemRequest,
 };
 use uuid::Uuid;
 use warp::{Filter, filters::BoxedFilter, http::StatusCode, reply::Response};
@@ -213,7 +213,7 @@ async fn create(
     req: CreateItemRequest,
 ) -> AppResult<Response> {
     let me = sess.user_id;
-    boxes::role(&state.db, box_id, me).await?;
+    boxes::require_add(&state.db, box_id, me).await?;
     let id = Uuid::new_v4();
     match req {
         CreateItemRequest::Note {
@@ -288,7 +288,7 @@ async fn create(
     Ok(json_status(&item, StatusCode::CREATED))
 }
 
-/// Loads the item and checks the caller may modify it (author or box owner).
+/// Loads the item and checks the caller may modify it (see `BoxRole::can_edit_item`).
 async fn load_editable(
     state: &AppState,
     me: Uuid,
@@ -297,9 +297,9 @@ async fn load_editable(
 ) -> AppResult<BoxItem> {
     let role = boxes::role(&state.db, box_id, me).await?;
     let item = load_one(&state.db, box_id, item_id).await?;
-    if role != BoxRole::Owner && item.author.id != me {
+    if !role.can_edit_item(item.author.id == me) {
         return Err(AppError::forbidden(
-            "only the author or the box owner can change this item",
+            "you may not change this item in this box",
         ));
     }
     Ok(item)
@@ -313,7 +313,7 @@ async fn update(
     req: UpdateItemRequest,
 ) -> AppResult<Response> {
     let item = load_editable(&state, sess.user_id, box_id, item_id).await?;
-    match item.content {
+    let changed = match item.content {
         ItemContent::Note { title, body } => {
             let title = match req.title {
                 Some(t) => validate::note_title(&t)?,
@@ -327,26 +327,39 @@ async fn update(
                 return Err(AppError::bad_request("a note needs a title or a body"));
             }
             sqlx::query!(
-                "UPDATE box_items SET title = $2, body = $3, updated_at = now() WHERE id = $1",
+                r#"UPDATE box_items SET title = $2, body = $3, updated_at = now()
+                   WHERE id = $1 AND ($4::timestamptz IS NULL OR updated_at = $4)"#,
                 item_id,
                 title,
-                body
+                body,
+                req.base_updated_at,
             )
             .execute(&state.db)
-            .await?;
+            .await?
+            .rows_affected()
         }
         ItemContent::Image { .. } => {
             if let Some(c) = req.caption {
                 let caption = validate::caption(&c)?;
                 sqlx::query!(
-                    "UPDATE box_items SET caption = $2, updated_at = now() WHERE id = $1",
+                    r#"UPDATE box_items SET caption = $2, updated_at = now()
+                       WHERE id = $1 AND ($3::timestamptz IS NULL OR updated_at = $3)"#,
                     item_id,
-                    caption
+                    caption,
+                    req.base_updated_at,
                 )
                 .execute(&state.db)
-                .await?;
+                .await?
+                .rows_affected()
+            } else {
+                1
             }
         }
+    };
+    if changed == 0 {
+        // Deleted meanwhile (404), or edited by somebody else.
+        load_one(&state.db, box_id, item_id).await?;
+        return Err(AppError::conflict("somebody else changed this meanwhile"));
     }
     updated(&state, &sess, box_id, item_id).await
 }
@@ -401,8 +414,8 @@ async fn delete(
     Ok(no_content())
 }
 
-/// Moves an item inside its box. Any member of the box may do this: a shared box is one
-/// box, so everybody sees (and can rearrange) the same contents.
+/// Moves an item inside its box. Any member but a viewer may do this: a shared box is
+/// one box, so everybody sees (and can rearrange) the same contents.
 async fn place(
     state: AppState,
     sess: Session,
@@ -410,7 +423,7 @@ async fn place(
     item_id: Uuid,
     transform: ItemTransform,
 ) -> AppResult<Response> {
-    boxes::role(&state.db, box_id, sess.user_id).await?;
+    boxes::require_add(&state.db, box_id, sess.user_id).await?;
     validate::transform(&transform)?;
     let updated = sqlx::query!(
         "UPDATE box_items SET transform = $3 WHERE id = $2 AND box_id = $1",

@@ -40,21 +40,35 @@ a minute. Counted in the server's memory (`crates/server/src/limit.rs`).
 | GET | /api/boxes | – | Vec\<MemoryBox\> | owned + shared with caller (the client lays them out on one tabletop; there is no visiting other users). Each carries `on_lid`: its items on top of the lid, shown even while it is shut |
 | POST | /api/boxes | CreateBoxRequest | 201 MemoryBox | |
 | GET | /api/boxes/{id} | – | BoxDetail | owner or shared |
-| PATCH | /api/boxes/{id} | UpdateBoxRequest | MemoryBox | owner only |
+| PATCH | /api/boxes/{id} | UpdateBoxRequest | MemoryBox | owner or editor; send only the fields that changed, so people changing different things keep both |
 | DELETE | /api/boxes/{id} | – | 204 | owner only; deletes items (images remain until GC) |
-| PUT | /api/boxes/{id}/shares/{user_id} | – | 204 | owner only; target must be an accepted connection |
+| PUT | /api/boxes/{id}/shares/{user_id} | ShareRequest | 204 | owner only; target must be an accepted connection. Shares the box, or changes the role of someone who has it (see Roles) |
 | DELETE | /api/boxes/{id}/shares/{user_id} | – | 204 | owner, or the user it is shared with when `user_id` is themselves (taking it off their own table); also forgets where that user had put the box |
 | PUT | /api/boxes/{id}/placement | BoxPlacement | 204 | owner or shared: where the box stands on the *caller's* table (each user arranges their own; returned as `MemoryBox::placement`) |
 | DELETE | /api/boxes/{id}/placement | – | 204 | owner or shared: back to the client's automatic layout |
-| POST | /api/boxes/{id}/items | CreateItemRequest | 201 BoxItem | owner or shared |
-| PATCH | /api/boxes/{id}/items/{item_id} | UpdateItemRequest | BoxItem | author or box owner |
-| PUT | /api/boxes/{id}/items/{item_id}/transform | ItemTransform | BoxItem | any box member (owner or shared): moves the item; `surface` picks the floor, a wall, the underside or the top of the lid (absent = floor) |
-| DELETE | /api/boxes/{id}/items/{item_id} | – | 204 | author or box owner |
+| POST | /api/boxes/{id}/items | CreateItemRequest | 201 BoxItem | owner, editor or contributor |
+| PATCH | /api/boxes/{id}/items/{item_id} | UpdateItemRequest | BoxItem | the author (unless a viewer now), box owner or editor. With `base_updated_at` (the version that was edited): 409 if somebody changed the item since. Moving an item doesn't count as a change |
+| PUT | /api/boxes/{id}/items/{item_id}/transform | ItemTransform | BoxItem | owner, editor or contributor: moves the item; `surface` picks the floor, a wall, the underside or the top of the lid (absent = floor) |
+| DELETE | /api/boxes/{id}/items/{item_id} | – | 204 | the author (unless a viewer now), box owner or editor |
 | POST | /api/images | multipart, field `file` | 201 ImageInfo | ≤ MAX_IMAGE_BYTES, ALLOWED_IMAGE_TYPES; type is sniffed from the bytes, not trusted from the client |
 | GET | /api/images/{id} | – | image bytes | uploader, or anyone who can see a box containing it. `Cache-Control: private, max-age=31536000, immutable` |
 | GET | /api/health | – | 200 "ok" | *public* |
 | POST | /api/events/ticket | – | EventTicket | a one-time ticket for the event socket, good for 30 s |
 | GET | /api/events/socket?ticket=… | – | WebSocket | live updates, see below. The ticket is the auth (no cookie needed); 401 if unknown, used or expired |
+
+## Roles
+
+A box has one owner. Everybody it is shared with has one of three roles, chosen by the owner
+and changeable at any time (`BoxRole` in `crates/shared`, stored in `box_shares.role`):
+
+| | viewer | contributor | editor | owner |
+|---|---|---|---|---|
+| look inside, arrange their own table, take the box off it | ✓ | ✓ | ✓ | ✓ |
+| add items, edit / delete their own, move any item | | ✓ | ✓ | ✓ |
+| edit / delete anybody's items, rename and restyle the box | | | ✓ | ✓ |
+| share, change roles, delete the box | | | | ✓ |
+
+The server checks the role on every request. The client only hides what isn't allowed.
 
 ## Live updates
 
@@ -70,8 +84,8 @@ each time. A socket whose session has ended (logout, expiry) is closed.
 | Event | To | Client does |
 |---|---|---|
 | `connections` | both sides of a request / accept / removal; everybody who sees my name when I change it | `GET /api/connections` |
-| `boxes` | a box's members when it is deleted; the user a box is shared with or unshared from; both sides when a connection is removed; my other tabs on create / placement; everybody who sees my name when I change it | `GET /api/boxes` |
-| `box_shares` | my other tabs when I share / unshare; the owner when someone takes a box shared with them off their table | `GET /api/boxes/{id}` if open |
+| `boxes` | a box's members when it is deleted; the user a box is shared with or unshared from, or whose role in it changes; both sides when a connection is removed; my other tabs on create / placement; everybody who sees my name when I change it | `GET /api/boxes` |
+| `box_shares` | my other tabs when I share / unshare or change a role; the owner when someone takes a box shared with them off their table | `GET /api/boxes/{id}` if open |
 | `box_updated` | box members on rename / restyle | takes name, style, appearance |
 | `item_created`, `item_updated`, `item_deleted` | box members | applies the item (open box contents, or a shut box's `on_lid` / `item_count`) |
 

@@ -7,7 +7,9 @@ use std::collections::HashSet;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy_egui::{EguiContext, egui};
-use storykeep_shared::{BoxDetail, Connection, ConnectionStatus, MemoryBox, ServerEvent, limits};
+use storykeep_shared::{
+    BoxDetail, BoxRole, BoxShare, Connection, ConnectionStatus, MemoryBox, ServerEvent, limits,
+};
 use uuid::Uuid;
 
 use crate::api::{Api, ApiReply};
@@ -154,7 +156,7 @@ fn handle_people_replies(
             ApiReply::ShareChanged {
                 box_id,
                 user,
-                shared,
+                role,
                 result,
             } => {
                 people.pending_shares.remove(&(*box_id, user.id));
@@ -163,9 +165,15 @@ fn handle_people_replies(
                         if let Some(detail) =
                             open.detail.as_mut().filter(|d| d.memory_box.id == *box_id)
                         {
-                            detail.shared_with.retain(|u| u.id != user.id);
-                            if *shared {
-                                detail.shared_with.push(user.clone());
+                            let shares = &mut detail.shared_with;
+                            let known = shares.iter_mut().find(|s| s.user.id == user.id);
+                            match (role, known) {
+                                (Some(role), Some(share)) => share.role = *role,
+                                (Some(role), None) => shares.push(BoxShare {
+                                    user: user.clone(),
+                                    role: *role,
+                                }),
+                                (None, _) => shares.retain(|s| s.user.id != user.id),
                             }
                         }
                     }
@@ -383,6 +391,16 @@ fn lists_ui(ui: &mut egui::Ui, people: &mut People, api: &Api) {
     }
 }
 
+/// What a role allows, to go after "you" or "they".
+pub fn may(role: BoxRole) -> &'static str {
+    match role {
+        BoxRole::Owner => "can do everything",
+        BoxRole::Editor => "can edit everything",
+        BoxRole::Contributor => "can add notes and photos",
+        BoxRole::Viewer => "can look inside",
+    }
+}
+
 /// Everything the sharing tab needs.
 #[derive(SystemParam)]
 pub struct SharingUi<'w> {
@@ -397,8 +415,8 @@ pub fn sharing_ui(ui: &mut egui::Ui, b: &MemoryBox, detail: Option<&BoxDetail>, 
         return;
     };
     ui.label(muted(
-        "Friends you share this box with get the very same box on their table: \
-         they can add notes and photos and rearrange what is inside.",
+        "Friends you share this box with get the very same box on their table. \
+         You choose what each of them may do.",
     ));
     ui.add_space(6.0);
     let friends: Vec<Connection> = p.people.accepted().cloned().collect();
@@ -409,11 +427,11 @@ pub fn sharing_ui(ui: &mut egui::Ui, b: &MemoryBox, detail: Option<&BoxDetail>, 
         return;
     }
     for c in friends {
-        let shared = detail.shared_with.iter().any(|u| u.id == c.user.id);
+        let share = detail.shared_with.iter().find(|s| s.user.id == c.user.id);
         let key = (b.id, c.user.id);
         let busy = p.people.pending_shares.contains(&key);
         ui.horizontal(|ui| {
-            let mut checked = shared;
+            let mut checked = share.is_some();
             if ui
                 .add_enabled(
                     !busy,
@@ -422,17 +440,54 @@ pub fn sharing_ui(ui: &mut egui::Ui, b: &MemoryBox, detail: Option<&BoxDetail>, 
                 .changed()
             {
                 p.people.pending_shares.insert(key);
-                p.api.set_share(b.id, c.user.clone(), checked);
+                p.api
+                    .set_share(b.id, c.user.clone(), checked.then_some(BoxRole::Contributor));
             }
             if busy {
                 ui.spinner();
             }
+            let Some(share) = share else {
+                return;
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut role = share.role;
+                ui.add_enabled_ui(!busy, |ui| {
+                    egui::ComboBox::from_id_salt(("share-role", c.user.id))
+                        .selected_text(role.label())
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            for r in BoxRole::SHARED {
+                                ui.selectable_value(&mut role, r, r.label());
+                            }
+                        });
+                });
+                if role != share.role {
+                    p.people.pending_shares.insert(key);
+                    p.api.set_share(b.id, c.user.clone(), Some(role));
+                }
+            });
         });
     }
+    if !detail.shared_with.is_empty() {
+        ui.add_space(6.0);
+        for (role, what) in [
+            (BoxRole::Viewer, "see what is inside, change nothing"),
+            (
+                BoxRole::Contributor,
+                "add things, change their own, move anything",
+            ),
+            (
+                BoxRole::Editor,
+                "also change or delete anything inside, and the box's name and look",
+            ),
+        ] {
+            ui.label(muted(format!("{}: {what}", role.label())).small());
+        }
+    }
     // Shares with people who are no longer connections (shouldn't normally happen).
-    for u in &detail.shared_with {
-        if !p.people.accepted().any(|c| c.user.id == u.id) {
-            ui.label(muted(format!("also shared with {}", u.display_name)));
+    for s in &detail.shared_with {
+        if !p.people.accepted().any(|c| c.user.id == s.user.id) {
+            ui.label(muted(format!("also shared with {}", s.user.display_name)));
         }
     }
 }

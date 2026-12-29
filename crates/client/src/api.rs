@@ -4,9 +4,9 @@
 use bevy::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use storykeep_shared::{
-    BoxDetail, BoxItem, BoxPlacement, ConnectRequest, Connection, CreateBoxRequest,
+       BoxDetail, BoxItem, BoxPlacement, BoxRole, ConnectRequest, Connection, CreateBoxRequest,
     CreateItemRequest, ImageInfo, ItemTransform, LoginRequest, Me, MemoryBox, PublicUser,
-    RegisterRequest, ServerEvent, UpdateBoxRequest, UpdateItemRequest,
+    RegisterRequest, ServerEvent, ShareRequest, UpdateBoxRequest, UpdateItemRequest,
 };
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
@@ -55,7 +55,8 @@ pub enum ApiReply {
     ShareChanged {
         box_id: Uuid,
         user: PublicUser,
-        shared: bool,
+        /// What they may do now; `None`: not shared with them any more.
+        role: Option<BoxRole>,
         result: ApiResult<()>,
     },
 
@@ -290,14 +291,18 @@ impl Api {
         );
     }
 
-    pub fn set_share(&self, box_id: Uuid, user: PublicUser, shared: bool) {
-        let method = if shared { "PUT" } else { "DELETE" };
+    /// Shares a box with a friend (or changes their role); `None` takes it away again.
+    pub fn set_share(&self, box_id: Uuid, user: PublicUser, role: Option<BoxRole>) {
+        let (method, body) = match role {
+            Some(role) => ("PUT", json(&ShareRequest { role })),
+            None => ("DELETE", Body::Empty),
+        };
         let path = format!("/api/boxes/{box_id}/shares/{}", user.id);
-        self.spawn(method, path, Body::Empty, Auth::Required, move |result| {
+        self.spawn(method, path, body, Auth::Required, move |result| {
             ApiReply::ShareChanged {
                 box_id,
                 user,
-                shared,
+                role,
                 result,
             }
         });
@@ -464,7 +469,7 @@ pub fn note_update(title: String, body: String) -> UpdateItemRequest {
     UpdateItemRequest {
         title: Some(title),
         body: Some(body),
-        caption: None,
+        ..default()
     }
 }
 
@@ -475,11 +480,3 @@ pub fn caption_update(caption: String) -> UpdateItemRequest {
     }
 }
 
-/// Full update of everything the editor controls.
-pub fn box_update(b: &MemoryBox) -> UpdateBoxRequest {
-    UpdateBoxRequest {
-        name: Some(b.name.trim().to_owned()),
-        style: Some(b.style),
-        appearance: Some(b.appearance.clone()),
-    }
-}

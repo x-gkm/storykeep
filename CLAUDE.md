@@ -2,7 +2,9 @@
 
 3D "memory boxes" app. Users register/log in, find each other by a preshared `find_name`,
 connect, and create customizable 3D metal boxes (style, color, metallic/roughness, …) holding notes
-and images. Boxes can be shared with connections.
+and images. Boxes can be shared with connections, each with a role (`BoxRole`: viewer,
+contributor, editor; table in `docs/api.md`). **Ask `BoxRole::can_add` / `can_edit` /
+`can_edit_item`**, on the server and in the client, rather than comparing roles.
 
 ## Layout
 
@@ -28,7 +30,7 @@ and images. Boxes can be shared with connections.
 - Boxes sit on one tabletop (mine, then ones shared with me; a shared box is the same box
   for everyone). Each user arranges their own table: dragging a box moves it, its brass corner
   knob turns it, saved per user as `BoxPlacement`. Items have an `ItemTransform` any box
-  member may change (the item picked up gets its own card, `PanelKind::Item`, left of the
+  member but a viewer may change (the item picked up gets its own card, `PanelKind::Item`, left of the
   box); its `surface` puts them on the floor, a wall, or the lid (inside or
   on top; lid-top items come with every box as `MemoryBox::on_lid` and always show; the lid
   shuts while the item in hand is on top, see `contents::LidDown`); face

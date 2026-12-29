@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.owner_id, s.role AS \"share_role?\" FROM memory_boxes b\n           LEFT JOIN box_shares s ON s.box_id = b.id AND s.user_id = $2\n           WHERE b.id = $1 AND (b.owner_id = $2 OR s.user_id IS NOT NULL)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "memory_boxes",
+            "name": "owner_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "share_role?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "box_shares",
+            "name": "role"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "a49ce992865ea98dbb66c49792df3b1dc9aef6aaf1761ec11af0adcd65a0cec6"
+}

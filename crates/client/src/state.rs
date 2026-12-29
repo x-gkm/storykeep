@@ -176,16 +176,25 @@ fn handle_room_replies(
                         boxes.sort_by_key(|b| (b.role != BoxRole::Owner, b.created_at));
                         for b in &mut boxes {
                             let Some(old) = room.get(b.id) else {
-                                if !first && b.role == BoxRole::Viewer {
+                                if !first && b.role != BoxRole::Owner {
                                     toasts.info(format!(
-                                        "{} shared \u{201c}{}\u{201d} with you",
-                                        b.owner.display_name, b.name
+                                        "{} shared \u{201c}{}\u{201d} with you: you {}",
+                                        b.owner.display_name,
+                                        b.name,
+                                        crate::people::may(b.role)
                                     ));
                                 }
                                 continue;
                             };
+                            if old.role != b.role {
+                                toasts.info(format!(
+                                    "In \u{201c}{}\u{201d} you now {}",
+                                    b.name,
+                                    crate::people::may(b.role)
+                                ));
+                            }
                             // An edit not saved yet is newer than the server's copy.
-                            if saves.is_saving(b.id) {
+                            if b.role.can_edit() && saves.is_saving(b.id) {
                                 b.name.clone_from(&old.name);
                                 b.style = old.style;
                                 b.appearance.clone_from(&old.appearance);

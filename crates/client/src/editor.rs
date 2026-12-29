@@ -10,11 +10,11 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContext, egui};
 use storykeep_shared::{
     Appearance, BoxPlacement, BoxRole, BoxStyle, CreateBoxRequest, MemoryBox, Rgba, ServerEvent,
-    limits,
+    UpdateBoxRequest, limits,
 };
 use uuid::Uuid;
 
-use crate::api::{self, Api, ApiReply};
+use crate::api::{Api, ApiReply};
 use crate::boxes::{BoxEntities, BoxLayout, approach, box_view, dims_of};
 use crate::camera::{OrbitCamera, apply_camera};
 use crate::items::{self, ItemsUi};
@@ -33,13 +33,28 @@ const SAVE_DEBOUNCE_SECS: f64 = 0.6;
 #[derive(Resource, Default)]
 pub struct PendingSaves {
     dirty: HashMap<Uuid, f64>,
+    /// What I changed and the server hasn't confirmed: only that is sent, so somebody
+    /// else editing the same box keeps their changes.
+    changed: HashMap<Uuid, Changed>,
     seq: u64,
     latest_sent: HashMap<Uuid, u64>,
 }
 
+/// Which parts of a box were edited.
+#[derive(Default, Clone, Copy)]
+struct Changed {
+    name: bool,
+    style: bool,
+    appearance: bool,
+}
+
 impl PendingSaves {
-    pub fn mark(&mut self, id: Uuid, now: f64) {
-        self.dirty.insert(id, now);
+    fn mark(&mut self, old: &MemoryBox, new: &MemoryBox, now: f64) {
+        self.dirty.insert(new.id, now);
+        let c = self.changed.entry(new.id).or_default();
+        c.name |= old.name != new.name;
+        c.style |= old.style != new.style;
+        c.appearance |= old.appearance != new.appearance;
     }
 
     pub fn is_saving(&self, id: Uuid) -> bool {
@@ -126,7 +141,8 @@ fn flush_saves(time: Res<Time>, mut pending: ResMut<PendingSaves>, room: Res<Roo
         .collect();
     for id in due {
         pending.dirty.remove(&id);
-        let Some(b) = room.get(id).filter(|b| b.role == BoxRole::Owner) else {
+        let Some(b) = room.get(id).filter(|b| b.role.can_edit()) else {
+            pending.changed.remove(&id);
             continue;
         };
         // Invalid drafts (e.g. empty name) simply wait for the next valid edit.
@@ -136,7 +152,16 @@ fn flush_saves(time: Res<Time>, mut pending: ResMut<PendingSaves>, room: Res<Roo
         pending.seq += 1;
         let seq = pending.seq;
         pending.latest_sent.insert(id, seq);
-        api.update_box(id, seq, &api::box_update(b));
+        let c = pending.changed.get(&id).copied().unwrap_or_default();
+        api.update_box(
+            id,
+            seq,
+            &UpdateBoxRequest {
+                name: c.name.then(|| b.name.trim().to_owned()),
+                style: c.style.then_some(b.style),
+                appearance: c.appearance.then(|| b.appearance.clone()),
+            },
+        );
     }
 }
 
@@ -145,6 +170,7 @@ fn handle_save_replies(
     mut pending: ResMut<PendingSaves>,
     mut room: ResMut<Room>,
     mut toasts: ResMut<Toasts>,
+    api: Res<Api>,
 ) {
     for reply in replies.read() {
         let ApiReply::BoxSaved { id, seq, result } = reply else {
@@ -157,10 +183,11 @@ fn handle_save_replies(
         match result {
             Ok(saved) => {
                 // Only adopt the server copy if nothing was edited since.
-                if is_latest
-                    && !pending.dirty.contains_key(id)
-                    && let Some(b) = room.get_mut(*id)
-                {
+                if is_latest && !pending.dirty.contains_key(id) {
+                    pending.changed.remove(id);
+                    let Some(b) = room.get_mut(*id) else {
+                        continue;
+                    };
                     // Where it stands and what lies on its lid are saved separately (and
                     // may be mid-drag).
                     let placement = b.placement;
@@ -170,13 +197,21 @@ fn handle_save_replies(
                     b.on_lid = on_lid;
                 }
             }
-            Err(e) => toasts.error(format!("Could not save the box: {e}")),
+            Err(e) => {
+                toasts.error(format!("Could not save the box: {e}"));
+                // Not allowed any more, or gone: show what is really there.
+                if matches!(e.status, 403 | 404) {
+                    pending.dirty.remove(id);
+                    pending.changed.remove(id);
+                    api.load_boxes();
+                }
+            }
         }
     }
 }
 
-/// A box renamed or restyled by its owner (me, in another tab; see `live`). An edit of
-/// mine not saved yet wins: it is about to overwrite this one anyway.
+/// A box renamed or restyled by its owner or an editor (or me, in another tab; see
+/// `live`). What I changed myself and isn't saved yet stays as I have it.
 fn apply_live_box_updates(
     mut replies: MessageReader<ApiReply>,
     pending: Res<PendingSaves>,
@@ -184,12 +219,18 @@ fn apply_live_box_updates(
 ) {
     for reply in replies.read() {
         if let ApiReply::Live(ServerEvent::BoxUpdated { memory_box: new }) = reply
-            && !pending.is_saving(new.id)
             && let Some(b) = room.get_mut(new.id)
         {
-            b.name.clone_from(&new.name);
-            b.style = new.style;
-            b.appearance.clone_from(&new.appearance);
+            let mine = pending.changed.get(&new.id).copied().unwrap_or_default();
+            if !mine.name {
+                b.name.clone_from(&new.name);
+            }
+            if !mine.style {
+                b.style = new.style;
+            }
+            if !mine.appearance {
+                b.appearance.clone_from(&new.appearance);
+            }
             b.updated_at = new.updated_at;
         }
     }
@@ -449,7 +490,12 @@ fn box_card(
         return;
     };
     let is_owner = original.role == BoxRole::Owner;
-    if !is_owner && editor.tab != Tab::Add {
+    let allowed = match editor.tab {
+        Tab::Add => true,
+        Tab::Customize => original.role.can_edit(),
+        Tab::Sharing => is_owner,
+    };
+    if !allowed {
         editor.tab = Tab::Add;
     }
     let mut draft = original.clone();
@@ -472,7 +518,11 @@ fn box_card(
         let subtitle = if is_owner {
             "Your memory box".to_owned()
         } else {
-            format!("Shared by {}", original.owner.display_name)
+            format!(
+                "Shared by {} \u{00b7} {}",
+                original.owner.display_name,
+                original.role.label()
+            )
         };
         ui.horizontal(|ui| {
             small_caps(ui, &subtitle);
@@ -494,14 +544,16 @@ fn box_card(
         });
         ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
-            let e = &mut *editor;
-            ui.selectable_value(&mut e.tab, Tab::Add, "Add");
-            if is_owner {
+        if original.role.can_edit() {
+            ui.horizontal(|ui| {
+                let e = &mut *editor;
+                ui.selectable_value(&mut e.tab, Tab::Add, "Add");
                 ui.selectable_value(&mut e.tab, Tab::Customize, "Customize");
-                ui.selectable_value(&mut e.tab, Tab::Sharing, "Share");
-            }
-        });
+                if is_owner {
+                    ui.selectable_value(&mut e.tab, Tab::Sharing, "Share");
+                }
+            });
+        }
         ui.separator();
         // Only the long Customize tab scrolls; the rest of the card always fits.
         match editor.tab {
@@ -521,7 +573,7 @@ fn box_card(
     // Live preview: the 3D box follows the draft immediately; saving is debounced
     // (and waits for a valid state, see `flush_saves`).
     if draft != original {
-        pending.mark(id, time.elapsed_secs_f64());
+        pending.mark(&original, &draft, time.elapsed_secs_f64());
         if let Some(b) = room.get_mut(id) {
             *b = draft;
         }
@@ -654,6 +706,9 @@ fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api
             .text("strength"),
     );
 
+    if b.role != BoxRole::Owner {
+        return;
+    }
     ui.add_space(14.0);
     ui.separator();
     let id = b.id;

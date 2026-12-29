@@ -12,7 +12,7 @@ use storykeep_server::{
     storage::Storage,
 };
 use storykeep_shared::{
-    ApiError, BoxDetail, BoxItem, BoxRole, BoxStyle, CLIENT_ID_HEADER, Connection,
+    ApiError, BoxDetail, BoxItem, BoxRole, BoxShare, BoxStyle, CLIENT_ID_HEADER, Connection,
     ConnectionStatus, ErrorCode, EventTicket, ImageInfo, ItemContent, Me, MemoryBox, PublicUser,
     ServerEvent,
 };
@@ -631,7 +631,7 @@ async fn box_crud_and_appearance_validation() {
 }
 
 #[tokio::test]
-async fn sharing_requires_connection_and_viewer_permissions() {
+async fn sharing_requires_connection_and_contributor_permissions() {
     let api = setup_or_skip!();
     let p = prefix();
     let (mut owner, owner_me) = Client::register(&api, &p, "olivia").await;
@@ -642,7 +642,7 @@ async fn sharing_requires_connection_and_viewer_permissions() {
 
     // Not connected yet → 403; pending isn't enough either.
     let r = owner
-        .empty("PUT", &share_url)
+        .put(&share_url, &json!({ "role": "contributor" }))
         .await
         .expect(StatusCode::FORBIDDEN);
     assert_eq!(r.error().code, ErrorCode::Forbidden);
@@ -655,7 +655,7 @@ async fn sharing_requires_connection_and_viewer_permissions() {
         .expect(StatusCode::CREATED)
         .json();
     owner
-        .empty("PUT", &share_url)
+        .put(&share_url, &json!({ "role": "contributor" }))
         .await
         .expect(StatusCode::FORBIDDEN);
     friend
@@ -664,11 +664,11 @@ async fn sharing_requires_connection_and_viewer_permissions() {
         .expect(StatusCode::OK);
 
     owner
-        .empty("PUT", &share_url)
+        .put(&share_url, &json!({ "role": "contributor" }))
         .await
         .expect(StatusCode::NO_CONTENT);
     owner
-        .empty("PUT", &share_url)
+        .put(&share_url, &json!({ "role": "contributor" }))
         .await
         .expect(StatusCode::NO_CONTENT); // idempotent
 
@@ -679,16 +679,19 @@ async fn sharing_requires_connection_and_viewer_permissions() {
         .json();
     assert_eq!(
         detail.shared_with,
-        vec![PublicUser {
-            id: friend_me.id,
-            display_name: "fred".into()
+        vec![BoxShare {
+            user: PublicUser {
+                id: friend_me.id,
+                display_name: "fred".into()
+            },
+            role: BoxRole::Contributor,
         }]
     );
 
-    // Friend sees it as viewer.
+    // Friend sees it as contributor.
     let list: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(StatusCode::OK).json();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].role, BoxRole::Viewer);
+    assert_eq!(list[0].role, BoxRole::Contributor);
     // There is no visiting other people's rooms.
     friend
         .get(&format!("/api/users/{}/boxes", owner_me.id))
@@ -701,7 +704,7 @@ async fn sharing_requires_connection_and_viewer_permissions() {
         .json();
     assert!(fd.shared_with.is_empty(), "only filled for the owner");
 
-    // Viewer can't edit/delete/share the box.
+    // A contributor can't edit/delete/share the box.
     friend
         .patch(
             &format!("/api/boxes/{}", b.id),
@@ -714,11 +717,11 @@ async fn sharing_requires_connection_and_viewer_permissions() {
         .await
         .expect(StatusCode::FORBIDDEN);
     friend
-        .empty("PUT", &share_url)
+        .put(&share_url, &json!({ "role": "contributor" }))
         .await
         .expect(StatusCode::FORBIDDEN);
 
-    // Viewer can add items and edit their own.
+    // They can add items and edit their own.
     let item: storykeep_shared::BoxItem = friend
         .post(
             &format!("/api/boxes/{}/items", b.id),
@@ -745,7 +748,7 @@ async fn sharing_requires_connection_and_viewer_permissions() {
         .json();
     assert!(matches!(upd.content, ItemContent::Note { ref body, .. } if body == "edited"));
 
-    // Viewer can't edit the owner's item; owner can edit the viewer's item.
+    // They can't edit the owner's item; the owner can edit theirs.
     let owner_item: storykeep_shared::BoxItem = owner
         .post(
             &format!("/api/boxes/{}/items", b.id),
@@ -769,7 +772,7 @@ async fn sharing_requires_connection_and_viewer_permissions() {
         .await
         .expect(StatusCode::FORBIDDEN);
 
-    // ... but anyone in the box can move any item (a shared box is one box).
+    // ... but they can move any item (a shared box is one box).
     assert_eq!(owner_item.transform, None);
     let moved: storykeep_shared::BoxItem = friend
         .put(
@@ -843,7 +846,7 @@ async fn sharing_requires_connection_and_viewer_permissions() {
         .await
         .expect(StatusCode::NO_CONTENT);
 
-    // The viewer can take the box off their own table, but not unshare it from others.
+    // They can take the box off their own table, but not unshare it from others.
     friend
         .empty(
             "DELETE",
@@ -873,7 +876,7 @@ async fn sharing_requires_connection_and_viewer_permissions() {
         .await
         .expect(StatusCode::NOT_FOUND);
     owner
-        .empty("PUT", &share_url)
+        .put(&share_url, &json!({ "role": "contributor" }))
         .await
         .expect(StatusCode::NO_CONTENT);
 
@@ -967,9 +970,9 @@ async fn image_upload_fetch_and_permissions() {
         other => panic!("unexpected {other:?}"),
     }
     owner
-        .empty(
-            "PUT",
+        .put(
             &format!("/api/boxes/{}/shares/{}", b.id, friend_me.id),
+            &json!({ "role": "contributor" }),
         )
         .await
         .expect(StatusCode::NO_CONTENT);
@@ -1081,11 +1084,11 @@ async fn placement_is_per_user() {
         .await
         .expect(StatusCode::NOT_FOUND);
 
-    // A viewer arranges their own table without moving the box on the owner's.
+    // A friend arranges their own table without moving the box on the owner's.
     owner
-        .empty(
-            "PUT",
+        .put(
             &format!("/api/boxes/{}/shares/{}", b.id, friend_me.id),
+            &json!({ "role": "contributor" }),
         )
         .await
         .expect(StatusCode::NO_CONTENT);
@@ -1176,9 +1179,12 @@ async fn live_events_reach_the_other_side_but_not_the_sender() {
     // above wasn't echoed).
     let b = bob.create_box("Shared").await;
     let me: Me = alice.get("/api/me").await.expect(StatusCode::OK).json();
-    bob.empty("PUT", &format!("/api/boxes/{}/shares/{}", b.id, me.id))
-        .await
-        .expect(StatusCode::NO_CONTENT);
+    bob.put(
+        &format!("/api/boxes/{}/shares/{}", b.id, me.id),
+        &json!({ "role": "contributor" }),
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
     assert_eq!(next_event(&mut ws).await, ServerEvent::Boxes);
 
     // What Bob puts in it and how he restyles it show up live.
@@ -1231,7 +1237,7 @@ async fn disconnecting_forgets_where_shared_boxes_stood() {
 
     let conn = connect(&mut owner, &mut friend, &find).await;
     owner
-        .empty("PUT", &share)
+        .put(&share, &json!({ "role": "contributor" }))
         .await
         .expect(StatusCode::NO_CONTENT);
     for id in [b.id, mine.id] {
@@ -1247,7 +1253,7 @@ async fn disconnecting_forgets_where_shared_boxes_stood() {
 
     connect(&mut owner, &mut friend, &find).await;
     owner
-        .empty("PUT", &share)
+        .put(&share, &json!({ "role": "contributor" }))
         .await
         .expect(StatusCode::NO_CONTENT);
     let boxes: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(StatusCode::OK).json();
@@ -1396,4 +1402,185 @@ async fn image_gc_tries_again_when_the_store_fails() {
 
     gc_orphans(&state, day).await.unwrap();
     assert_eq!(left().await, 0);
+}
+
+#[tokio::test]
+async fn share_roles_decide_what_a_friend_may_do() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut owner, owner_me) = Client::register(&api, &p, "olivia").await;
+    let (mut friend, friend_me) = Client::register(&api, &p, "fred").await;
+    connect(&mut owner, &mut friend, &format!("{p} fred")).await;
+    let b = owner.create_box("Shared").await;
+    let url = format!("/api/boxes/{}", b.id);
+    let items = format!("{url}/items");
+    let share = format!("{url}/shares/{}", friend_me.id);
+    let note = json!({"kind": "note", "title": "n", "body": ""});
+    let spot = json!({"x": 0.1, "y": 0.0, "rotation": 0.0, "scale": 1.0, "layer": 1});
+    let theirs: BoxItem = owner
+        .post(&items, &note)
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+
+    // Only the three roles, and always one of them.
+    for bad in [json!({"role": "owner"}), json!({"role": "king"}), json!({})] {
+        owner
+            .put(&share, &bad)
+            .await
+            .expect(StatusCode::BAD_REQUEST);
+    }
+
+    use StatusCode as S;
+    let mut own: Option<BoxItem> = None;
+    // Up through the roles, then back down: a role taken away counts at once.
+    for role in [
+        BoxRole::Viewer,
+        BoxRole::Contributor,
+        BoxRole::Editor,
+        BoxRole::Contributor,
+        BoxRole::Viewer,
+    ] {
+        owner
+            .put(&share, &json!({ "role": role }))
+            .await
+            .expect(S::NO_CONTENT);
+        let ok = |allowed: bool, yes: S| if allowed { yes } else { S::FORBIDDEN };
+        let (add, edit) = (role != BoxRole::Viewer, role == BoxRole::Editor);
+
+        let seen: BoxDetail = friend.get(&url).await.expect(S::OK).json();
+        assert_eq!(seen.memory_box.role, role);
+        let list: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(S::OK).json();
+        assert_eq!(list[0].role, role);
+        let detail: BoxDetail = owner.get(&url).await.expect(S::OK).json();
+        assert_eq!(detail.shared_with.len(), 1);
+        assert_eq!(detail.shared_with[0].role, role);
+
+        let r = friend.post(&items, &note).await.expect(ok(add, S::CREATED));
+        if add {
+            own = Some(r.json());
+        }
+        let theirs = format!("{items}/{}", theirs.id);
+        friend
+            .put(&format!("{theirs}/transform"), &spot)
+            .await
+            .expect(ok(add, S::OK));
+        if let Some(own) = &own {
+            friend
+                .patch(&format!("{items}/{}", own.id), &json!({"body": "mine"}))
+                .await
+                .expect(ok(add, S::OK));
+        }
+        friend
+            .patch(&theirs, &json!({"body": "edited"}))
+            .await
+            .expect(ok(edit, S::OK));
+        friend
+            .patch(&url, &json!({"name": "Renamed"}))
+            .await
+            .expect(ok(edit, S::OK));
+        // Never theirs to do.
+        friend.empty("DELETE", &url).await.expect(S::FORBIDDEN);
+        friend
+            .put(&share, &json!({"role": "editor"}))
+            .await
+            .expect(S::FORBIDDEN);
+        friend
+            .empty("DELETE", &format!("{url}/shares/{}", owner_me.id))
+            .await
+            .expect(S::FORBIDDEN);
+        // Their own table is theirs, whatever the role.
+        friend
+            .put(
+                &format!("{url}/placement"),
+                &json!({"x": 1.0, "z": 1.0, "rotation": 0.0}),
+            )
+            .await
+            .expect(S::NO_CONTENT);
+    }
+    let own = format!("{items}/{}", own.unwrap().id);
+    friend.empty("DELETE", &own).await.expect(S::FORBIDDEN);
+    let theirs = format!("{items}/{}", theirs.id);
+    friend.empty("DELETE", &theirs).await.expect(S::FORBIDDEN);
+    owner
+        .put(&share, &json!({"role": "editor"}))
+        .await
+        .expect(S::NO_CONTENT);
+    friend.empty("DELETE", &theirs).await.expect(S::NO_CONTENT);
+    // A viewer can still take it off their own table.
+    owner
+        .put(&share, &json!({"role": "viewer"}))
+        .await
+        .expect(S::NO_CONTENT);
+    friend.empty("DELETE", &share).await.expect(S::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn edits_at_the_same_time_do_not_overwrite_each_other() {
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut owner, _) = Client::register(&api, &p, "olivia").await;
+    let (mut friend, friend_me) = Client::register(&api, &p, "fred").await;
+    connect(&mut owner, &mut friend, &format!("{p} fred")).await;
+    let b = owner.create_box("Shared").await;
+    let url = format!("/api/boxes/{}", b.id);
+    owner
+        .put(
+            &format!("{url}/shares/{}", friend_me.id),
+            &json!({"role": "editor"}),
+        )
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    let start: BoxItem = owner
+        .post(
+            &format!("{url}/items"),
+            &json!({"kind": "note", "title": "n", "body": "start"}),
+        )
+        .await
+        .expect(StatusCode::CREATED)
+        .json();
+    let item = format!("{url}/items/{}", start.id);
+    let edit =
+        |body: &str, base: &BoxItem| json!({"body": body, "base_updated_at": base.updated_at});
+
+    // Moving it is not an edit.
+    owner
+        .put(
+            &format!("{item}/transform"),
+            &json!({"x": 0.1, "y": 0.0, "rotation": 0.0, "scale": 1.0, "layer": 1}),
+        )
+        .await
+        .expect(StatusCode::OK);
+    // Both start from the same text; the second one is told instead of winning.
+    let first: BoxItem = friend
+        .patch(&item, &edit("fred's", &start))
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    let r = owner
+        .patch(&item, &edit("olivia's", &start))
+        .await
+        .expect(StatusCode::CONFLICT);
+    assert_eq!(r.error().code, ErrorCode::Conflict);
+    let now: BoxDetail = owner.get(&url).await.expect(StatusCode::OK).json();
+    assert!(matches!(&now.items[0].content, ItemContent::Note { body, .. } if body == "fred's"));
+    owner
+        .patch(&item, &edit("both", &first))
+        .await
+        .expect(StatusCode::OK);
+
+    // Different things about the box, each sent alone, both stay.
+    owner
+        .patch(&url, &json!({"name": "New name"}))
+        .await
+        .expect(StatusCode::OK);
+    let both: MemoryBox = friend
+        .patch(&url, &json!({"style": "chest"}))
+        .await
+        .expect(StatusCode::OK)
+        .json();
+    assert_eq!(
+        (both.name.as_str(), both.style),
+        ("New name", BoxStyle::Chest)
+    );
 }

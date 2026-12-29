@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE box_items SET caption = $2, updated_at = now()\n                       WHERE id = $1 AND ($3::timestamptz IS NULL OR updated_at = $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e968cd9082750503b7a767dc061f2264f0bc744ec60913a65a38e8b8ba0cb436"
+}

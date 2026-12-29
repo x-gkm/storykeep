@@ -28,6 +28,16 @@
 - [x] Açık kutuya yakınlaşınca kutunun kartı ekrandan taşmıyor
 - [ ] Gerçek telefon/tablet ve trackpad ile elle deneme
 
+## 3b. Ortak kullanım ve izinler
+
+- [x] Kutu sahibi her arkadaşına ayrı izin veriyor: **Can look** (sadece bakar), **Can add** (ekler, kendi eklediğini düzenler, taşır), **Can edit** (her şeyi düzenler, kutunun adını ve görünümünü değiştirir)
+- [x] Kutuyu silmek ve paylaşmak sadece sahibinde
+- [x] İzinler sunucuda denetleniyor, değişince arkadaşın ekranına hemen yansıyor
+- [x] Eski paylaşımlar aynı kaldı (Can add)
+- [x] İki kişi aynı notu düzenlerse yazılar birbirini silmiyor, ikinci kişi uyarılıyor
+- [x] İki kişi kutunun farklı özelliklerini değiştirirse ikisi de kalıyor
+- [ ] İki gerçek kişiyle elle deneme
+
 ## 4. Yayına alma (deploy)
 
 - [x] `Dockerfile`, `compose.yaml` (HTTPS proxy + sunucu + PostgreSQL + fotoğraf deposu), `.env.example`

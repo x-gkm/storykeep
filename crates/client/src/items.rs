@@ -5,8 +5,9 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy_egui::{EguiContext, egui};
+use chrono::{DateTime, Utc};
 use storykeep_shared::{
-    BoxItem, BoxRole, CreateItemRequest, ItemContent, ItemSurface, ItemTransform, MemoryBox,
+    BoxItem, CreateItemRequest, ItemContent, ItemSurface, ItemTransform, MemoryBox,
     ServerEvent, limits,
 };
 use uuid::Uuid;
@@ -34,6 +35,25 @@ struct EditDraft {
     title: String,
     body: String,
     caption: String,
+    /// `updated_at` of the item this edit started from: if it isn't the item's any more,
+    /// somebody else changed it meanwhile.
+    base: DateTime<Utc>,
+}
+
+impl EditDraft {
+    fn of(item: &BoxItem) -> Self {
+        let (title, body, caption) = match &item.content {
+            ItemContent::Note { title, body } => (title.clone(), body.clone(), String::new()),
+            ItemContent::Image { caption, .. } => (String::new(), String::new(), caption.clone()),
+        };
+        Self {
+            item_id: item.id,
+            title,
+            body,
+            caption,
+            base: item.updated_at,
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -308,11 +328,21 @@ fn handle_item_replies(
                             *slot = item.clone();
                             slot.transform = transform;
                         }
-                        if state.editing.as_ref().is_some_and(|e| e.item_id == item.id) {
+                        // Moving it leaves an edit going on.
+                        if matches!(reply, ApiReply::ItemUpdated { .. })
+                            && state.editing.as_ref().is_some_and(|e| e.item_id == item.id)
+                        {
                             state.editing = None;
                         }
                     }
-                    Err(e) => toasts.error(format!("Could not save the change: {e}")),
+                    Err(e) => {
+                        toasts.error(format!("Could not save the change: {e}"));
+                        // Not allowed any more, gone, or changed by somebody else: show
+                        // what is really there (an edit going on stays open).
+                        if matches!(e.status, 403 | 404 | 409) && open.id == Some(*box_id) {
+                            api.load_box(*box_id);
+                        }
+                    }
                 }
             }
             ApiReply::ItemDeleted {
@@ -408,6 +438,10 @@ fn drop_photos(
             toasts.error("Drop pictures onto a box");
             continue;
         };
+        if room.get(box_id).is_some_and(|b| !b.role.can_add()) {
+            toasts.error("You can only look at this box");
+            continue;
+        }
         selection.selected = Some(box_id);
         for file in drop.files {
             api.upload_image(box_id, file, String::new());
@@ -416,7 +450,8 @@ fn drop_photos(
 }
 
 fn can_edit(b: &MemoryBox, item: &BoxItem, session: &Session) -> bool {
-    b.role == BoxRole::Owner || session.my_id() == Some(item.author.id)
+    b.role
+        .can_edit_item(session.my_id() == Some(item.author.id))
 }
 
 /// The item picked up in the box: who added it, editing, deleting, straightening.
@@ -460,7 +495,7 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
             .editing
             .as_ref()
             .is_some_and(|e| e.item_id == item.id);
-        if editing {
+        if editing && can_edit(b, &item, &p.session) {
             edit_item_ui(ui, b, &item, p);
             return;
         }
@@ -481,6 +516,10 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
                     ui.label(egui::RichText::new(caption).italics());
                 }
             }
+        }
+        // Only looking: nothing to move or change.
+        if !b.role.can_add() {
+            return;
         }
         ui.add_space(4.0);
         // Faces that are hard to drag onto (the lid's top faces away while the box
@@ -534,20 +573,7 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
                 return;
             }
             if ui.small_button("Edit").clicked() {
-                p.state.editing = Some(match &item.content {
-                    ItemContent::Note { title, body } => EditDraft {
-                        item_id: item.id,
-                        title: title.clone(),
-                        body: body.clone(),
-                        caption: String::new(),
-                    },
-                    ItemContent::Image { caption, .. } => EditDraft {
-                        item_id: item.id,
-                        title: String::new(),
-                        body: String::new(),
-                        caption: caption.clone(),
-                    },
-                });
+                p.state.editing = Some(EditDraft::of(&item));
             }
             if p.state.confirm_delete == Some(item.id) {
                 if ui
@@ -613,21 +639,43 @@ fn edit_item_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsU
             save = Some(api::caption_update(draft.caption.trim().to_owned()));
         }
     }
+    let mut base = draft.base;
+    let conflict = base != item.updated_at;
+    if conflict {
+        ui.colored_label(
+            palette::ERROR,
+            "Somebody else changed this while you were writing. It now says:",
+        );
+        let theirs = match &item.content {
+            ItemContent::Note { title, body } => format!("{title}\n{body}"),
+            ItemContent::Image { caption, .. } => caption.clone(),
+        };
+        scroll_area(ui, ("note-theirs", item.id), 100.0, |ui| {
+            ui.label(egui::RichText::new(theirs.trim()).italics());
+        });
+    }
     ui.horizontal(|ui| {
+        let label = if conflict { "Save mine instead" } else { "Save" };
         if ui
-            .add_enabled(save.is_some(), primary_button("Save"))
+            .add_enabled(save.is_some(), primary_button(label))
             .clicked()
-            && let Some(req) = save
+            && let Some(mut req) = save
         {
+            // Having seen their version, mine may replace that one (but no later one).
+            if conflict {
+                base = item.updated_at;
+            }
+            req.base_updated_at = Some(base);
             p.api.update_item(b.id, item.id, &req);
         }
-        if ui.button("Cancel").clicked() {
+        let cancel = if conflict { "Keep theirs" } else { "Cancel" };
+        if ui.button(cancel).clicked() {
             p.state.editing = None;
         }
     });
 }
 
-/// The "Add" tab: a note or a photo.
+/// The "Add" tab: a note or a photo (for whoever may only look: just that).
 pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi) {
     if open.id != Some(b.id) || open.loading {
         ui.horizontal(|ui| {
@@ -643,7 +691,24 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
         }
         return;
     }
-    if open.detail_for(b.id).is_some_and(|d| d.items.is_empty()) {
+    // Keep the image cache warm for photos in the box (the 3D cards show them).
+    if let Some(detail) = open.detail_for(b.id) {
+        for item in &detail.items {
+            if let ItemContent::Image { image, .. } = &item.content {
+                ImageCache::load(&mut p.cache, image, &p.api);
+            }
+        }
+    }
+    let empty = open.detail_for(b.id).is_some_and(|d| d.items.is_empty());
+    if !b.role.can_add() {
+        ui.label(muted(if empty {
+            "This box is still empty."
+        } else {
+            "You can look at everything in this box. Click a note or a photo to pick it up."
+        }));
+        return;
+    }
+    if empty {
         ui.label(muted(
             "This box is still empty. Tuck a note or a photo inside!",
         ));
@@ -715,12 +780,4 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
             ui.label(muted("uploading\u{2026}"));
         }
     });
-    // Keep the image cache warm for photos in the box (the 3D cards show them).
-    if let Some(detail) = open.detail_for(b.id) {
-        for item in &detail.items {
-            if let ItemContent::Image { image, .. } = &item.content {
-                ImageCache::load(&mut p.cache, image, &p.api);
-            }
-        }
-    }
 }
