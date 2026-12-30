@@ -1,7 +1,7 @@
-# Storykeep: the server with the client embedded, as one image. See docs/deploy.md.
+# Storykeep: the server with the client embedded, as one image.
 FROM rust:1-slim-trixie AS build
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates pkg-config \
+    && apt-get install -y --no-install-recommends brotli curl ca-certificates pkg-config \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add wasm32-unknown-unknown
 # Trunk fetches the wasm-bindgen that matches Cargo.lock, and this wasm-opt, by itself.

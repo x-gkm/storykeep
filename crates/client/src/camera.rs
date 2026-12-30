@@ -18,7 +18,7 @@ use bevy::render::view::Tonemapping;
 use bevy::window::PrimaryWindow;
 use bevy_egui::PrimaryEguiContext;
 
-use crate::panels::{ON_TOP_LAYER, PanelKind, Panels};
+use crate::panels::{ON_TOP_LAYER, PanelKind, Panels, TOUCH_SLOP};
 use crate::scene::{LOGIN_VIEW, environment_map, fog_color};
 use crate::state::{AppState, Selection};
 use crate::ui::UiPointer;
@@ -109,6 +109,8 @@ pub struct CameraControl {
     touch_on_ui: bool,
     /// The card the fingers came down on: pinching zooms it.
     touch_panel: Option<PanelKind>,
+    /// The finger moved too far for a tap (none keeps perfectly still).
+    touch_moved: bool,
     /// Distance and angle between two fingers last frame.
     pinch: Option<(f32, f32)>,
 }
@@ -371,6 +373,7 @@ fn touch_input(
             control.moved = false;
             control.touch_on_ui = ui.over_ui;
             control.touch_panel = ui.panel;
+            control.touch_moved = false;
         }
         control.pinch = None;
     }
@@ -382,6 +385,13 @@ fn touch_input(
         control.pinch = None;
         return;
     }
+    // Whether there is a widget under the finger shows once the card was drawn with it.
+    if !control.touch_moved
+        && active.len() == 1
+        && control.touch_panel.is_some_and(|k| panels.captures_pointer(k))
+    {
+        control.touch_on_ui = true;
+    }
     if control.touch_on_ui || control.grabbed {
         return;
     }
@@ -389,9 +399,13 @@ fn touch_input(
         [t] => {
             control.pinch = None;
             let d = t.delta();
-            if d.length() > 0.5 {
-                control.moved = true;
+            if t.distance().length() > TOUCH_SLOP {
+                control.touch_moved = true;
             }
+            if !control.touch_moved {
+                return;
+            }
+            control.moved = true;
             pan_delta(&mut cam, d, aim.drag_speed());
         }
         [a, b, ..] => {

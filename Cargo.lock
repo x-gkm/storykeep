@@ -3242,7 +3242,6 @@ dependencies = [
  "bytemuck",
  "ecolor",
  "emath",
- "epaint_default_fonts",
  "font-types",
  "harfrust",
  "log",
@@ -6509,6 +6508,7 @@ dependencies = [
  "bevy_egui",
  "chrono",
  "console_error_panic_hook",
+ "epaint_default_fonts",
  "js-sys",
  "serde",
  "serde_json",
@@ -6543,6 +6543,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "uuid",
  "warp",
 ]

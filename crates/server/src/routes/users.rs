@@ -232,7 +232,7 @@ async fn find_user(state: AppState, sess: Session, q: FindQuery) -> AppResult<Re
     state
         .limiter
         .check(limit::FIND, &sess.user_id.to_string())?;
-    let name = q.name.trim();
+    let name = validate::one_way(&q.name);
     let user = sqlx::query_as!(
         PublicUser,
         "SELECT id, display_name FROM users WHERE find_name = $1::text::citext",

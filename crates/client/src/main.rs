@@ -57,6 +57,8 @@ mod surfaces;
 #[cfg(target_arch = "wasm32")]
 mod textures;
 #[cfg(target_arch = "wasm32")]
+mod typing;
+#[cfg(target_arch = "wasm32")]
 mod ui;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -77,8 +79,8 @@ fn main() {
                         title: "Storykeep".into(),
                         canvas: Some("#storykeep".into()),
                         fit_canvas_to_parent: true,
-                        // Keep browser default handling so egui's text agent can open the
-                        // virtual keyboard on mobile.
+                        // Keep browser default handling: touching the scene then also
+                        // takes the keyboard from a real field (`typing.rs`).
                         prevent_default_event_handling: false,
                         ..default()
                     }),
@@ -114,6 +116,7 @@ fn main() {
             account::AccountPlugin,
             drafts::DraftsPlugin,
             keys::KeysPlugin,
+            typing::TypingPlugin,
         ))
         .run();
 }

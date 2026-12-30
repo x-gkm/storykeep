@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Days, Utc};
 use storykeep_shared::{Appearance, BoxPlacement, ItemTransform, limits};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{AppError, AppResult};
 
@@ -61,12 +62,40 @@ pub fn password(s: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Names people know each other by: written one way only, so that nobody can take one that
+/// looks just like somebody else's.
+fn person_name(field: &str, s: &str, min: usize, max: usize) -> AppResult<String> {
+    no_control_chars(field, s.trim())?;
+    let s = one_way(s);
+    if s.chars().any(is_invisible) {
+        return Err(AppError::bad_request(format!(
+            "{field} must not contain invisible characters"
+        )));
+    }
+    single_line(field, &s, min, max)
+}
+
+/// Letters composed, single spaces: also what somebody looking for a name typed.
+pub fn one_way(s: &str) -> String {
+    let composed: String = s.nfc().collect();
+    composed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Takes no room, turns the text around, or is a blank that doesn't count as a space.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0000}'..='\u{e007f}')
+}
+
 pub fn display_name(s: &str) -> AppResult<String> {
-    single_line("display_name", s, 1, limits::DISPLAY_NAME_MAX)
+    person_name("display_name", s, 1, limits::DISPLAY_NAME_MAX)
 }
 
 pub fn find_name(s: &str) -> AppResult<String> {
-    single_line("find_name", s, limits::FIND_NAME_MIN, limits::FIND_NAME_MAX)
+    person_name("find_name", s, limits::FIND_NAME_MIN, limits::FIND_NAME_MAX)
 }
 
 pub fn box_name(s: &str) -> AppResult<String> {
@@ -174,6 +203,11 @@ mod tests {
     fn find_name_trims_and_limits() {
         assert_eq!(find_name("  Blue Fox ").unwrap(), "Blue Fox");
         assert!(find_name("ab").is_err());
+        // One way to write it: no double spaces, letters composed, nothing invisible.
+        assert_eq!(find_name("Blue \u{a0} Fox").unwrap(), "Blue Fox");
+        assert_eq!(find_name("es\u{327}ra").unwrap(), "e\u{15f}ra");
+        assert!(find_name("esra\u{200b}").is_err());
+        assert!(find_name("\u{3164}\u{3164}\u{3164}").is_err());
         assert!(find_name("a\nb c").is_err());
     }
 

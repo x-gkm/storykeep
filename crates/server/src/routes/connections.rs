@@ -150,7 +150,7 @@ async fn create(state: AppState, sess: Session, req: ConnectRequest) -> AppResul
     state.limiter.check(limit::FIND, &me.to_string())?;
     let target = sqlx::query_scalar!(
         "SELECT id FROM users WHERE find_name = $1::text::citext",
-        req.find_name.trim()
+        crate::validate::one_way(&req.find_name)
     )
     .fetch_optional(&state.db)
     .await?

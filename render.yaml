@@ -1,4 +1,4 @@
-# The free deployment: see docs/deploy.md.
+# Render runs the server; the database and the images are on Supabase.
 services:
   - type: web
     name: storykeep

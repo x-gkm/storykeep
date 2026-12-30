@@ -45,7 +45,7 @@ a minute. Counted in the server's memory (`crates/server/src/limit.rs`).
 | GET | /api/boxes/{id} | – | BoxDetail | owner or shared |
 | PATCH | /api/boxes/{id} | UpdateBoxRequest | MemoryBox | owner or editor; send only the fields that changed, so people changing different things keep both |
 | DELETE | /api/boxes/{id} | – | 204 | owner only; off everybody's table, but kept for `limits::TRASH_DAYS` so the owner can put it back |
-| PUT | /api/boxes/{id}/shares/{user_id} | ShareRequest | 204 | owner only; target must be an accepted connection. Shares the box, or changes the role of someone who has it (see Roles) |
+| PUT | /api/boxes/{id}/shares/{user_id} | ShareRequest | 204 | owner only; target must be an accepted connection. Shares the box, or changes the role of someone who has it (see Roles). 409 once it is shared with `limits::BOX_PEOPLE_MAX` (10) people |
 | DELETE | /api/boxes/{id}/shares/{user_id} | – | 204 | owner, or the user it is shared with when `user_id` is themselves (taking it off their own table); also forgets where that user had put the box |
 | PUT | /api/boxes/{id}/placement | BoxPlacement | 204 | owner or shared: where the box stands on the *caller's* table (each user arranges their own; returned as `MemoryBox::placement`) |
 | DELETE | /api/boxes/{id}/placement | – | 204 | owner or shared: back to the client's automatic layout |
@@ -62,6 +62,7 @@ a minute. Counted in the server's memory (`crates/server/src/limit.rs`).
 | POST | /api/boxes/{id}/items/{item_id}/comments | CommentRequest | BoxItem | owner, editor or contributor |
 | DELETE | /api/boxes/{id}/items/{item_id}/comments/{comment_id} | – | BoxItem | the comment's author, box owner or editor |
 | GET | /api/trash | – | Vec\<TrashedBox\> | the caller's own deleted boxes |
+| GET | /api/trash/items | – | Vec\<TrashedFrom\> | the deleted items the caller may put back, from every box on their table that isn't sealed, last deleted first |
 | DELETE | /api/boxes/{id}/trash/{item_id} | – | 204 | whoever may delete the item: a deleted item, and its picture, for good |
 | DELETE | /api/trash/{id} | – | 204 | owner only: a deleted box for good, with everything in it |
 | GET | /api/images/usage | – | ImageUsage | how much the caller's images take up, of `MAX_USER_IMAGE_BYTES` (100 MiB). An upload that doesn't fit gets 403. Deleted pictures count until deleted for good |

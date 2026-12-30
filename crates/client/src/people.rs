@@ -19,6 +19,7 @@ use crate::panels::{
     PanelContext, PanelKind, PanelPass, PanelPlacement, Panels, card, panel_ctx, scroll_area,
 };
 use crate::state::{AppState, OpenBox, Room, Session, Toasts};
+use crate::typing;
 use crate::ui::{UiToggles, muted, palette, small_caps, title};
 
 #[derive(Resource, Default)]
@@ -86,9 +87,9 @@ fn announce_changes(before: &[Connection], after: &[Connection], toasts: &mut To
             (ConnectionStatus::Pending, false, None) => {
                 toasts.info(tf("{} wants to connect", &[&c.user.display_name]))
             }
-            (ConnectionStatus::Accepted, true, Some(ConnectionStatus::Pending)) => toasts.info(
-                tf("{} accepted your request", &[&c.user.display_name]),
-            ),
+            (ConnectionStatus::Accepted, true, Some(ConnectionStatus::Pending)) => {
+                toasts.info(tf("{} accepted your request", &[&c.user.display_name]))
+            }
             _ => {}
         }
     }
@@ -280,16 +281,23 @@ fn people_ui(ui: &mut egui::Ui, session: &Session, people: &mut People, api: &Ap
         |ui| {
             let ok = people.find_input.trim().chars().count() >= limits::FIND_NAME_MIN
                 && !people.connecting;
-            if ui.add_enabled(ok, egui::Button::new(t("Connect"))).clicked() {
+            if ui
+                .add_enabled(ok, egui::Button::new(t("Connect")))
+                .clicked()
+            {
                 submit = true;
             }
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut people.find_input)
-                    .hint_text(t("their find name"))
-                    .char_limit(limits::FIND_NAME_MAX)
-                    .desired_width(ui.available_width()),
+            let (_, enter) = typing::singleline(
+                ui,
+                &mut people.find_input,
+                t("their find name"),
+                limits::FIND_NAME_MAX,
+                |edit| {
+                    edit.hint_text(t("their find name"))
+                        .desired_width(f32::INFINITY)
+                },
             );
-            submit |= ok && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            submit |= ok && enter;
         },
     );
     if submit {
@@ -305,7 +313,9 @@ fn people_ui(ui: &mut egui::Ui, session: &Session, people: &mut People, api: &Ap
     }
 
     // The card grows with the lists of people; only past this height do they scroll.
-    scroll_area(ui, "people-lists", LISTS_MAX_HEIGHT, |ui| lists_ui(ui, people, api));
+    scroll_area(ui, "people-lists", LISTS_MAX_HEIGHT, |ui| {
+        lists_ui(ui, people, api)
+    });
 }
 
 /// Requests to me, friends, and my requests still waiting.
@@ -417,16 +427,18 @@ pub fn sharing_ui(ui: &mut egui::Ui, b: &MemoryBox, detail: Option<&BoxDetail>, 
     };
     ui.label(muted(t(
         "Friends you share this box with get the very same box on their table. \
-         You choose what each of them may do."
+         You choose what each of them may do.",
     )));
     ui.add_space(6.0);
     let friends: Vec<Connection> = p.people.accepted().cloned().collect();
     if friends.is_empty() {
         ui.label(muted(t(
-            "Connect with someone first (Menu \u{2192} Friends) to share this box."
+            "Connect with someone first (Menu \u{2192} Friends) to share this box.",
         )));
         return;
     }
+    let (now, most) = (detail.shared_with.len(), limits::BOX_PEOPLE_MAX);
+    ui.label(muted(tf("Shared with {} of at most {} people", &[&now, &most])).small());
     for c in friends {
         let share = detail.shared_with.iter().find(|s| s.user.id == c.user.id);
         let key = (b.id, c.user.id);
@@ -435,14 +447,17 @@ pub fn sharing_ui(ui: &mut egui::Ui, b: &MemoryBox, detail: Option<&BoxDetail>, 
             let mut checked = share.is_some();
             if ui
                 .add_enabled(
-                    !busy,
+                    !busy && (share.is_some() || now < most),
                     egui::Checkbox::new(&mut checked, &c.user.display_name),
                 )
                 .changed()
             {
                 p.people.pending_shares.insert(key);
-                p.api
-                    .set_share(b.id, c.user.clone(), checked.then_some(BoxRole::Contributor));
+                p.api.set_share(
+                    b.id,
+                    c.user.clone(),
+                    checked.then_some(BoxRole::Contributor),
+                );
             }
             if busy {
                 ui.spinner();

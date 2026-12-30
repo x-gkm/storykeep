@@ -617,6 +617,31 @@ async fn share(
             "boxes can only be shared with accepted connections",
         ));
     }
+    let mut tx = state.db.begin().await?;
+    // One at a time, or two shares at once could both take the last place.
+    sqlx::query!("SELECT id FROM memory_boxes WHERE id = $1 FOR UPDATE", id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let others = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM box_shares WHERE box_id = $1 AND user_id <> $2"#,
+        id,
+        user
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let known = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM box_shares WHERE box_id = $1 AND user_id = $2) AS "known!""#,
+        id,
+        user
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !known && others >= limits::BOX_PEOPLE_MAX as i64 {
+        return Err(AppError::conflict(format!(
+            "a box can be shared with at most {} people",
+            limits::BOX_PEOPLE_MAX
+        )));
+    }
     sqlx::query!(
         r#"INSERT INTO box_shares (box_id, user_id, role) VALUES ($1, $2, $3)
            ON CONFLICT (box_id, user_id) DO UPDATE SET role = EXCLUDED.role"#,
@@ -624,8 +649,9 @@ async fn share(
         user,
         req.role.as_str(),
     )
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     publish_share_change(&state, &sess, id, user);
     Ok(no_content())
 }

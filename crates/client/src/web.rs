@@ -844,7 +844,7 @@ async fn shrink(file: &File) -> Result<Blob, HttpFailure> {
         .map_err(|e| js_err("encode image", e))
 }
 
-/// Opens the browser's file picker (via a detached `<input type=file>`) and calls
+/// Opens the browser's file picker (via a hidden `<input type=file>`) and calls
 /// `on_pick` with the chosen file. Nothing happens if the user cancels.
 ///
 /// Must be called shortly after a user gesture (a click), which egui buttons provide.
@@ -859,6 +859,16 @@ pub fn pick_image_file(on_pick: impl FnOnce(File) + 'static) -> Result<(), Strin
         .map_err(|_| "cannot create file input")?;
     input.set_type("file");
     input.set_accept(&ALLOWED_IMAGE_TYPES.join(","));
+
+    // In the page, unseen: phones may forget one that isn't in it before a file is chosen.
+    if let Some(old) = element("photo-file") {
+        old.remove();
+    }
+    input.set_id("photo-file");
+    input.set_hidden(true);
+    if let Some(body) = document.body() {
+        let _ = body.append_child(&input);
+    }
 
     let input_for_cb = input.clone();
     let on_change = Closure::once_into_js(move || {
@@ -1013,6 +1023,21 @@ pub fn set_input(id: &str, value: &str) {
     }
 }
 
+/// Where the text fields of the scene are, for the page to open real ones over them.
+pub fn show_fields(json: &str) {
+    page_with("fields", Some(json));
+}
+
+/// What is being written in a real field (`typing::Typing`).
+pub fn typing() -> Option<String> {
+    page_with("typing", None).as_string()
+}
+
+/// The last of it arrived.
+pub fn typing_heard() {
+    page("typingHeard");
+}
+
 /// Tells screen readers what happened in the scene.
 pub fn say(text: &str) {
     set_text("said", text);
@@ -1020,13 +1045,22 @@ pub fn say(text: &str) {
 
 /// Calls one of the page's own functions (`window.storykeep`).
 fn page(function: &str) {
+    page_with(function, None);
+}
+
+fn page_with(function: &str, argument: Option<&str>) -> JsValue {
     let get = |o: &JsValue, k: &str| js_sys::Reflect::get(o, &k.into()).unwrap_or_default();
     let ours = web_sys::window()
         .map(|w| get(&w, "storykeep"))
         .unwrap_or_default();
     if let Ok(f) = get(&ours, function).dyn_into::<js_sys::Function>() {
-        let _ = f.call0(&ours);
+        let answer = match argument {
+            Some(a) => f.call1(&ours, &a.into()),
+            None => f.call0(&ours),
+        };
+        return answer.unwrap_or_default();
     }
+    JsValue::UNDEFINED
 }
 
 /// The scene is on screen: the loading picture goes.

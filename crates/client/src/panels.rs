@@ -11,8 +11,10 @@
 //!    texture neither shows nor catches clicks), turns it to face the camera and
 //!    shows/hides it.
 //!
-//! Pointer input reaches a card through `bevy_picking` (see [`on_panel_move`]); keyboard
-//! input goes to the card last clicked (bevy_egui's focused non-window context).
+//! The mouse reaches a card through `bevy_picking` (see [`on_panel_move`]). A finger comes
+//! out of nowhere, with no move before it: [`aim_touches`] finds the card under it before
+//! egui hears of the touch. Keyboard input goes to the card last clicked (bevy_egui's
+//! focused non-window context); on phones see `typing.rs`.
 
 use std::collections::HashMap;
 
@@ -25,12 +27,15 @@ use bevy::picking::events::PointerMove;
 use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings, RayCastVisibility};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureUsages};
-use bevy_egui::input::EguiContextPointerPosition;
+use bevy::ecs::system::SystemParam;
+use bevy::input::touch::{TouchInput, TouchPhase};
+use bevy::picking::PickingSystems;
+use bevy_egui::input::{EguiContextPointerPosition, HoveredNonWindowEguiContext};
 use bevy_egui::picking::{PickableEguiContext, handle_out_system, handle_over_system};
-use bevy_egui::{EguiContext, EguiSchedule, egui};
+use bevy_egui::{EguiContext, EguiInputSet, EguiSchedule, PrimaryEguiContext, egui};
 
 use crate::camera::OrbitCamera;
-use crate::ui::palette;
+use crate::ui::{UiPointer, UiToggles, palette};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PanelKind {
@@ -229,6 +234,12 @@ impl Plugin for PanelsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Panels>()
             .add_systems(Startup, spawn_panels)
+            .add_systems(
+                PreUpdate,
+                aim_touches
+                    .in_set(EguiInputSet::InitReading)
+                    .before(PickingSystems::Backend),
+            )
             .add_systems(
                 PostUpdate,
                 update_panels.before(TransformSystems::Propagate),
@@ -574,6 +585,118 @@ fn on_panel_move(
     }
 }
 
+/// A finger that moved less than this (logical pixels) didn't move: it is a tap.
+pub const TOUCH_SLOP: f32 = 10.0;
+
+/// Tells egui which card a finger comes down on, and where, before it hears of the touch;
+/// and the scene whether something on the screen is in between.
+fn aim_touches(
+    mut touches: MessageReader<TouchInput>,
+    camera: Single<(&Camera, &GlobalTransform), With<OrbitCamera>>,
+    mut ray_cast: MeshRayCast,
+    quads: Query<(&PanelQuad, &Visibility)>,
+    mut contexts: Query<(&mut EguiContext, Has<PrimaryEguiContext>)>,
+    mut pointers: Query<&mut EguiContextPointerPosition>,
+    mut panels: ResMut<Panels>,
+    toggles: Res<UiToggles>,
+    mut ui: ResMut<UiPointer>,
+    // The finger on a card, and the card.
+    mut held: Local<Option<(u64, Entity)>>,
+    mut commands: Commands,
+) {
+    let (camera, camera_tf) = *camera;
+    for touch in touches.read() {
+        let first = touch.phase == TouchPhase::Started && held.is_none();
+        let on_screen = first
+            && contexts
+                .iter_mut()
+                .any(|(mut ctx, primary)| {
+                    let ctx = ctx.get_mut();
+                    // Fingers are less exact than a mouse.
+                    ctx.options_mut(|o| {
+                        o.input_options.max_click_dist = TOUCH_SLOP * 1.5;
+                        o.input_options.max_click_duration = 1.2;
+                    });
+                    ctx.all_styles_mut(|s| s.interaction.interact_radius = TOUCH_SLOP);
+                    primary && crate::ui::covers(ctx, touch.position)
+                });
+        if first {
+            *held = None;
+            commands.remove_resource::<HoveredNonWindowEguiContext>();
+            ui.panel = None;
+            ui.over_ui = on_screen || toggles.menu_open();
+        }
+        if on_screen {
+            continue;
+        }
+        let mine = held.filter(|(id, _)| *id == touch.id).map(|(_, c)| c);
+        if (first || mine.is_some())
+            && let Ok(ray) = camera.viewport_to_world(camera_tf, touch.position)
+        {
+            let settings = MeshRayCastSettings {
+                visibility: RayCastVisibility::Any,
+                filter: &|e| quads.get(e).is_ok_and(|(_, v)| *v != Visibility::Hidden),
+                early_exit_test: &|_| false,
+            };
+            let hits = ray_cast.cast_ray(ray, &settings);
+            let hit = hits
+                .iter()
+                .filter_map(|(e, hit)| Some((quads.get(*e).ok()?.0, hit.uv?)))
+                // A finger that came down on a card stays with that one.
+                .filter(|(q, _)| mine.is_none_or(|m| m == q.context))
+                // The nearest, but for one drawn over the scene.
+                .min_by_key(|(q, _)| !q.kind.on_top());
+            if let Some((q, uv)) = hit {
+                let surface = q.kind.surface() * ZOOM / panels.density(q.kind);
+                if let Ok(mut pointer) = pointers.get_mut(q.context) {
+                    pointer.position = egui::pos2(uv.x * surface.x, uv.y * surface.y);
+                }
+                if first {
+                    *held = Some((touch.id, q.context));
+                    commands.insert_resource(HoveredNonWindowEguiContext(q.context));
+                    ui.panel = Some(q.kind);
+                    // What is under the finger there is known once the card was drawn.
+                    panels.captures.insert(q.kind, false);
+                }
+            }
+        }
+        if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Canceled) && mine.is_some() {
+            *held = None;
+        }
+    }
+}
+
+/// Where on the screen a point of a card is.
+#[derive(SystemParam)]
+pub struct PanelPoints<'w, 's> {
+    panels: Res<'w, Panels>,
+    quads: Query<'w, 's, (&'static PanelQuad, &'static GlobalTransform)>,
+    camera: Single<'w, 's, (&'static Camera, &'static GlobalTransform), With<OrbitCamera>>,
+}
+
+impl PanelPoints<'_, '_> {
+    /// In logical pixels. `None` while the card isn't shown.
+    pub fn on_screen(&self, kind: PanelKind, p: egui::Pos2) -> Option<Vec2> {
+        if !self.panels.is_shown(kind) {
+            return None;
+        }
+        let anchor = self.panels.drawn.get(&kind)?.anchor;
+        let (_, quad) = self.quads.iter().find(|(q, _)| q.kind == kind)?;
+        let local = Vec3::new(
+            (p.x - anchor.x) / POINTS_PER_UNIT,
+            (anchor.y - p.y) / POINTS_PER_UNIT,
+            0.0,
+        );
+        let (camera, eye) = *self.camera;
+        camera.world_to_viewport(eye, quad.transform_point(local)).ok()
+    }
+}
+
+/// The card drawn in `ctx`, if it is one's.
+pub fn kind_of(ctx: &egui::Context) -> Option<PanelKind> {
+    ctx.data(|d| d.get_temp(egui::Id::new("panel-kind")))
+}
+
 /// Inner width of a panel's card, in points.
 fn card_width(kind: PanelKind) -> f32 {
     kind.size().x - 2.0 * SHADOW
@@ -590,6 +713,7 @@ pub fn card(
     if ctx.zoom_factor() != density {
         ctx.set_zoom_factor(density);
     }
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("panel-kind"), kind));
     let width = card_width(kind);
     let area_id = egui::Id::new(("card", kind as u8));
     let rect = egui::Area::new(area_id)

@@ -12,7 +12,7 @@ use bevy_egui::{
     PrimaryEguiContext, egui,
 };
 
-use storykeep_shared::{BoxRole, TrashedBox};
+use storykeep_shared::{BoxItem, BoxRole, ItemContent, TrashedBox, TrashedFrom, limits};
 use uuid::Uuid;
 
 use crate::api::{Api, ApiReply};
@@ -57,6 +57,8 @@ pub struct UiToggles {
     /// My deleted boxes, listed in the menu.
     trash_open: bool,
     trash: Option<Vec<TrashedBox>>,
+    /// What was deleted from the boxes on my table.
+    trash_items: Option<Vec<TrashedFrom>>,
     /// The list of my boxes in the menu is folded away.
     boxes_folded: bool,
     /// Asked whether to delete this box for good.
@@ -75,6 +77,10 @@ impl UiToggles {
     /// in hand would be: that one steps aside.
     pub fn cover_left(&self) -> bool {
         self.menu_open || self.people_open
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.menu_open
     }
 
     pub fn toggle_menu(&mut self) {
@@ -156,7 +162,7 @@ fn logo_family() -> egui::FontFamily {
 
 fn fonts() -> egui::FontDefinitions {
     use std::sync::Arc;
-    let mut fonts = egui::FontDefinitions::default();
+    let mut fonts = egui::FontDefinitions::empty();
     for (name, bytes) in [
         ("lato", &include_bytes!("../assets/fonts/Lato.ttf")[..]),
         ("kalam", &include_bytes!("../assets/fonts/Kalam.ttf")[..]),
@@ -169,18 +175,28 @@ fn fonts() -> egui::FontDefinitions {
             .font_data
             .insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
     }
-    // Lato for body text, keeping egui's fonts as fallbacks (symbols, emoji).
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "lato".into());
-    fonts
-        .families
-        .insert(heading_family(), vec!["kalam".into(), "lato".into()]);
-    fonts
-        .families
-        .insert(logo_family(), vec!["great_vibes".into(), "lato".into()]);
+    // Symbols and emoji, a little smaller to fit the text, as egui has them.
+    for (name, bytes, scale) in [
+        ("emoji", epaint_default_fonts::NOTO_EMOJI_REGULAR, 0.81),
+        ("icons", epaint_default_fonts::EMOJI_ICON, 0.9),
+    ] {
+        let data = egui::FontData::from_static(bytes).tweak(egui::FontTweak {
+            scale,
+            ..default()
+        });
+        fonts.font_data.insert(name.into(), Arc::new(data));
+    }
+    for (family, first) in [
+        (egui::FontFamily::Proportional, None),
+        (egui::FontFamily::Monospace, None),
+        (heading_family(), Some("kalam")),
+        (logo_family(), Some("great_vibes")),
+    ] {
+        let names = first.into_iter().chain(["lato", "emoji", "icons"]);
+        fonts
+            .families
+            .insert(family, names.map(Into::into).collect());
+    }
     fonts
 }
 
@@ -433,10 +449,13 @@ fn hear_trash(mut replies: MessageReader<ApiReply>, mut toggles: ResMut<UiToggle
     for reply in replies.read() {
         match reply {
             ApiReply::Trash(Ok(boxes)) => toggles.trash = Some(boxes.clone()),
-            ApiReply::Trash(Err(_)) => toggles.trash_open = false,
+            ApiReply::TrashItems(Ok(items)) => toggles.trash_items = Some(items.clone()),
+            ApiReply::Trash(Err(_)) | ApiReply::TrashItems(Err(_)) => toggles.trash_open = false,
             ApiReply::BoxRestored(_)
             | ApiReply::BoxDeleted { .. }
-            | ApiReply::Purged { box_id: None, .. }
+            | ApiReply::ItemRestored { .. }
+            | ApiReply::ItemDeleted { .. }
+            | ApiReply::Purged { .. }
                 if toggles.trash_open =>
             {
                 api.load_trash()
@@ -444,6 +463,17 @@ fn hear_trash(mut replies: MessageReader<ApiReply>, mut toggles: ResMut<UiToggle
             _ => {}
         }
     }
+}
+
+/// Whether something of the screen's own UI is at `at` (logical pixels).
+pub fn covers(ctx: &egui::Context, at: Vec2) -> bool {
+    let zoom = ctx.zoom_factor();
+    layer_covers(ctx, egui::pos2(at.x / zoom, at.y / zoom))
+}
+
+fn layer_covers(ctx: &egui::Context, at: egui::Pos2) -> bool {
+    ctx.layer_id_at(at)
+        .is_some_and(|l| l.order != egui::Order::Background)
 }
 
 fn end_frame(
@@ -484,10 +514,10 @@ fn end_frame(
         return;
     };
     // Name tags live on the background layer and don't count as UI.
-    let over_screen_ui = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
-        ctx.layer_id_at(pos)
-            .is_some_and(|l| l.order != egui::Order::Background)
-    }) || ctx.egui_is_using_pointer();
+    let over_screen_ui = ctx
+        .input(|i| i.pointer.interact_pos())
+        .is_some_and(|pos| layer_covers(&ctx, pos))
+        || ctx.egui_is_using_pointer();
     // With the menu open, a click elsewhere only shuts it.
     let over_ui = over_screen_ui || panel_captures || toggles.menu_open;
     let wants_keyboard = ctx.egui_wants_keyboard_input() || panel_keyboard;
@@ -628,6 +658,7 @@ fn logo_and_menu(
                     if item(ui, t("Recently deleted")) {
                         toggles.trash_open = !toggles.trash_open;
                         toggles.trash = None;
+                        toggles.trash_items = None;
                         if toggles.trash_open {
                             api.load_trash();
                         }
@@ -636,7 +667,7 @@ fn logo_and_menu(
                         let toggles = &mut *toggles;
                         trash_ui(
                             ui,
-                            toggles.trash.as_deref(),
+                            toggles.trash.as_deref().zip(toggles.trash_items.as_deref()),
                             &mut toggles.confirm_purge,
                             &api,
                         );
@@ -835,37 +866,103 @@ fn vignette(mut contexts: EguiContexts) -> Result {
 }
 
 /// The boxes I deleted, in the menu.
+/// Everything deleted lately: my boxes, and what was in the boxes on my table.
 fn trash_ui(
     ui: &mut egui::Ui,
-    boxes: Option<&[TrashedBox]>,
+    trash: Option<(&[TrashedBox], &[TrashedFrom])>,
     confirm: &mut Option<Uuid>,
     api: &Api,
 ) {
-    let Some(boxes) = boxes else {
+    let Some((boxes, items)) = trash else {
         ui.spinner();
         return;
     };
-    if boxes.is_empty() {
-        ui.label(muted(t("No deleted boxes")).small());
+    if boxes.is_empty() && items.is_empty() {
+        ui.label(muted(t("Nothing was deleted")).small());
         return;
     }
+    ui.set_width(300.0);
     egui::ScrollArea::vertical()
-        .max_height(180.0)
+        .max_height(240.0)
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             for b in boxes {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(&b.name).truncate())
-                        .on_hover_text(tf("Deleted on {}", &[&short_date(&b.deleted_at)]));
-                    if ui.small_button(t("Put back")).clicked() {
-                        api.restore_box(b.id);
-                    }
-                    if purge_button(ui, confirm, b.id) {
-                        api.purge_box(b.id);
-                    }
-                });
+                let what = tf("Box with {} things in it", &[&b.item_count]);
+                match trash_row(ui, &b.name, &what, &b.deleted_at, confirm, b.id) {
+                    Some(Gone::Back) => api.restore_box(b.id),
+                    Some(Gone::ForGood) => api.purge_box(b.id),
+                    None => {}
+                }
+            }
+            for i in items {
+                let item = &i.gone.item;
+                let what = tf("From {}", &[&i.box_name]);
+                let name = item_name(item);
+                match trash_row(ui, name, &what, &i.gone.deleted_at, confirm, item.id) {
+                    Some(Gone::Back) => api.restore_item(i.box_id, item.id),
+                    Some(Gone::ForGood) => api.purge_item(i.box_id, item.id),
+                    None => {}
+                }
             }
         });
     ui.label(muted(kept_for()).small());
+}
+
+/// What to call an item in a list.
+pub fn item_name(item: &BoxItem) -> &str {
+    let name = match &item.content {
+        ItemContent::Note { title, body } if title.is_empty() => body.trim(),
+        ItemContent::Note { title, .. } => title,
+        ItemContent::Place { name, .. } => name,
+        ItemContent::Image { caption, .. } => caption,
+    };
+    match name.lines().next().unwrap_or_default() {
+        "" if matches!(item.content, ItemContent::Image { .. }) => t("Photo"),
+        "" => t("Note"),
+        name => name,
+    }
+}
+
+/// What to do with something in the trash.
+pub enum Gone {
+    Back,
+    ForGood,
+}
+
+/// Something deleted: its name, where it was and how long it is still kept, with the
+/// buttons to put it back or delete it for good.
+pub fn trash_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    what: &str,
+    deleted_at: &chrono::DateTime<chrono::Utc>,
+    confirm: &mut Option<Uuid>,
+    id: Uuid,
+) -> Option<Gone> {
+    let days = i64::from(limits::TRASH_DAYS) - (web::now() - *deleted_at).num_days();
+    let left = tf("{} days left", &[&days.max(1)]);
+    let mut chosen = None;
+    let row = egui::vec2(ui.available_width(), 38.0);
+    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if purge_button(ui, confirm, id) {
+            chosen = Some(Gone::ForGood);
+        }
+        if ui.small_button(t("Put back")).clicked() {
+            chosen = Some(Gone::Back);
+        }
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(egui::Label::new(name).truncate())
+                .on_hover_text(tf("Deleted on {}", &[&short_date(deleted_at)]));
+            let line = if what.is_empty() {
+                left
+            } else {
+                format!("{left} \u{00b7} {what}")
+            };
+            ui.add(egui::Label::new(muted(line).small()).truncate());
+        });
+    });
+    chosen
 }
 
 /// Deletes something in the trash for good, asking once more. True when it should.
@@ -889,8 +986,8 @@ pub fn purge_button(ui: &mut egui::Ui, asked: &mut Option<Uuid>, id: Uuid) -> bo
 /// How long deleted things are kept.
 pub fn kept_for() -> String {
     tf(
-        "Kept for {} days",
-        &[&storykeep_shared::limits::TRASH_DAYS],
+        "Kept for {} days, then deleted for good",
+        &[&limits::TRASH_DAYS],
     )
 }
 
