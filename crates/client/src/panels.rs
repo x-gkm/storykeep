@@ -30,8 +30,7 @@ use bevy_egui::picking::{PickableEguiContext, handle_out_system, handle_over_sys
 use bevy_egui::{EguiContext, EguiSchedule, egui};
 
 use crate::camera::OrbitCamera;
-use crate::lang::t;
-use crate::ui::{muted, palette};
+use crate::ui::palette;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PanelKind {
@@ -615,9 +614,6 @@ pub fn card(
                     // Cards never scroll as a whole: they grow to fit, and only a long
                     // part of one scrolls, in a [`scroll_area`].
                     add(ui);
-                    if kind != PanelKind::Welcome {
-                        zoom_ui(ui, panels, kind);
-                    }
                 });
         })
         .response
@@ -654,32 +650,6 @@ pub fn card(
             panels.zoom_by(kind, (scroll * 0.0011).clamp(-0.15, 0.15).exp());
         }
     }
-}
-
-/// Making the card bigger or smaller, for whoever doesn't try the wheel.
-fn zoom_ui(ui: &mut egui::Ui, panels: &mut Panels, kind: PanelKind) {
-    let row = egui::vec2(ui.available_width(), 18.0);
-    ui.allocate_ui_with_layout(
-        row,
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            let mut button = |text: &str, tip: &'static str| {
-                ui.add(egui::Button::new(muted(text)).frame(false).small())
-                    .on_hover_text(t(tip))
-                    .clicked()
-            };
-            if button("+", "Bigger") {
-                panels.zoom_by(kind, 1.2);
-            }
-            let percent = format!("{:.0}%", panels.zoom(kind) * 100.0);
-            if button(&percent, "Back to its own size") {
-                panels.zoom.remove(&kind);
-            }
-            if button("\u{2212}", "Smaller") {
-                panels.zoom_by(kind, 1.0 / 1.2);
-            }
-        },
-    );
 }
 
 /// Something under the pointer uses the wheel itself this frame: the card doesn't zoom.

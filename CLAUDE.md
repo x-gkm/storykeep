@@ -26,7 +26,10 @@ contributor, editor; table in `docs/api.md`). **Ask `BoxRole::can_add` / `can_ed
   scrolls (the box card's Customize tab, a long note on the item card, the friends card's lists of people), via `panels::scroll_area`, which keeps the wheel while it can scroll. Only the
   logo/menu, toasts and box name tags are screen-space. Bare paper on a card passes clicks and drags on to
   the camera; only widgets take the pointer (`UiPointer`). The wheel (or a pinch) over a card zooms
-  the card, up to what fits on screen (`Panels::zoom_by`). Camera: left drag pans, right
+  the card, up to what fits on screen (`Panels::zoom_by`). Keep cards quiet: one form at a time
+  (`items::Form`), what is seldom needed behind the three dots (`ui::more_menu`), no zoom percentages or
+  long hints. The menu and the friends card push the item card aside (`UiToggles::cover_left`); a click
+  outside the menu only shuts it. Camera: left drag pans, right
   drag orbits (yaw + tilt), wheel zooms. Look: `docs/artstyle.jpeg`.
 - One box stands on the table at a time (`Room::on_table`, remembered in the browser); the others
   are chosen from the menu or with the arrows below. A shared box is the same box

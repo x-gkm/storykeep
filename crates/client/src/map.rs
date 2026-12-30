@@ -11,9 +11,11 @@ use crate::api::Api;
 use crate::images::{ImageCache, Source};
 use crate::lang::{t, tf};
 use crate::panels::keep_wheel;
-use crate::ui::{muted, palette, primary_button};
+use crate::ui::{palette, primary_when};
 
 pub const TILE: f64 = 256.0;
+/// Maps are printed on the card's paper rather than shining white.
+const PAPER_TINT: egui::Color32 = egui::Color32::from_rgb(250, 236, 212);
 const MIN_ZOOM: u32 = 2;
 const MAX_ZOOM: u32 = 18;
 /// Zoom of the picture on a place's card.
@@ -158,7 +160,8 @@ impl Picker {
                 .clicked();
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text(t("Town, address, map link or coordinates"))
+                    .hint_text(t("Town, address or map link"))
+                    .margin(egui::Margin::symmetric(8, 6))
                     .desired_width(ui.available_width()),
             );
             go |= ready && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -172,10 +175,13 @@ impl Picker {
                 }
             }
         });
+        if let Some(note) = &self.note {
+            ui.colored_label(palette::ERROR, note);
+        }
         let mut picked = None;
         for f in &self.found {
             if ui
-                .add(egui::Button::new(egui::RichText::new(&f.name).small()).frame(false).truncate())
+                .add(egui::Button::new(&f.name).frame(false).truncate())
                 .clicked()
             {
                 picked = Some(f.clone());
@@ -189,28 +195,10 @@ impl Picker {
             }
             self.found.clear();
         }
-        self.map(ui, cache, textures);
-        ui.horizontal(|ui| {
-            if ui.small_button("\u{2212}").clicked() {
-                self.zoom = self.zoom.saturating_sub(1).max(MIN_ZOOM);
-            }
-            if ui.small_button("+").clicked() {
-                self.zoom = (self.zoom + 1).min(MAX_ZOOM);
-            }
-            if ui
-                .add_enabled(!self.busy, egui::Button::new(t("Where I am")).small())
-                .clicked()
-            {
-                self.busy = true;
-                api.locate();
-            }
-            if self.busy {
-                ui.spinner();
-            }
-            if let Some(note) = &self.note {
-                ui.colored_label(palette::ERROR, note);
-            }
-        });
+        self.map(ui, cache, textures, api);
+        // Nothing to name before there is a place.
+        self.marker?;
+        ui.add_space(4.0);
         ui.add(
             egui::TextEdit::singleline(&mut self.name)
                 .hint_text(t("Name of the place"))
@@ -218,13 +206,8 @@ impl Picker {
                 .margin(egui::Margin::symmetric(8, 6))
                 .desired_width(f32::INFINITY),
         );
-        let ready = self.marker.is_some() && !self.name.trim().is_empty() && !self.adding;
-        let add = ui
-            .add_enabled(ready, primary_button(t("Put it in the box")))
-            .clicked();
-        if self.marker.is_none() {
-            ui.label(muted(t("Click the map to mark the place.")).small());
-        }
+        let ready = !self.name.trim().is_empty() && !self.adding;
+        let add = primary_when(ui, ready, t("Put it in the box")).clicked();
         let (lat, lon) = self.marker.filter(|_| add)?;
         self.adding = true;
         Some((self.name.trim().to_owned(), lat, lon))
@@ -236,10 +219,13 @@ impl Picker {
         ui: &mut egui::Ui,
         cache: &mut ResMut<ImageCache>,
         textures: &mut EguiUserTextures,
+        api: &Api,
     ) {
-        let size = egui::vec2(ui.available_width(), 230.0);
+        // Tiles pixel for pixel where the card is drawn finely, or their letters blur.
+        let tile = (TILE / f64::from(ui.ctx().pixels_per_point())).clamp(TILE * 0.6, TILE);
+        let size = egui::vec2(ui.available_width(), 260.0);
         let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-        let world = TILE * f64::from(1 << self.zoom);
+        let world = tile * f64::from(1 << self.zoom);
         let d = r.drag_delta();
         self.center[0] -= f64::from(d.x) / world;
         self.center[1] = (self.center[1] - f64::from(d.y) / world).clamp(0.0, 1.0);
@@ -266,7 +252,7 @@ impl Picker {
             }
         }
 
-        let world = TILE * f64::from(1 << self.zoom);
+        let world = tile * f64::from(1 << self.zoom);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(222, 216, 204));
         // Where a projected point is on the card.
@@ -279,8 +265,8 @@ impl Picker {
                 )
         };
         let n = 1_i64 << self.zoom;
-        let first = |c: f64, half: f32| ((c * world - f64::from(half)) / TILE).floor() as i64;
-        let last = |c: f64, half: f32| ((c * world + f64::from(half)) / TILE).floor() as i64;
+        let first = |c: f64, half: f32| ((c * world - f64::from(half)) / tile).floor() as i64;
+        let last = |c: f64, half: f32| ((c * world + f64::from(half)) / tile).floor() as i64;
         let half = size * 0.5;
         for ty in first(center[1], half.y).max(0)..=last(center[1], half.y).min(n - 1) {
             for tx in first(center[0], half.x)..=last(center[0], half.x) {
@@ -294,9 +280,9 @@ impl Picker {
                 let min = at([tx as f64 / n as f64, ty as f64 / n as f64]);
                 painter.image(
                     id,
-                    egui::Rect::from_min_size(min, egui::Vec2::splat(TILE as f32 + 0.5)),
+                    egui::Rect::from_min_size(min, egui::Vec2::splat(tile as f32 + 0.5)),
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
+                    PAPER_TINT,
                 );
             }
         }
@@ -315,6 +301,63 @@ impl Picker {
             egui::Color32::from_white_alpha(190),
         );
         painter.galley(corner, text, palette::INK);
+        // Rounded like the fields: paper over the corners, then an edge.
+        painter.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(4.0, palette::PAPER),
+            egui::StrokeKind::Outside,
+        );
+        painter.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.0, palette::FIELD_EDGE),
+            egui::StrokeKind::Inside,
+        );
+
+        // On the map itself: closer, further away, and to where I am.
+        let button = egui::Vec2::splat(28.0);
+        let corner = rect.right_top() + egui::vec2(-36.0, 8.0);
+        for (i, (text, by)) in [("+", 1), ("\u{2212}", -1)].into_iter().enumerate() {
+            let at = corner + egui::vec2(0.0, i as f32 * 32.0);
+            if ui
+                .put(egui::Rect::from_min_size(at, button), egui::Button::new(text))
+                .clicked()
+            {
+                self.zoom = self.zoom.saturating_add_signed(by).clamp(MIN_ZOOM, MAX_ZOOM);
+            }
+        }
+        let below = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.bottom() - 36.0),
+            egui::pos2(rect.right() - 110.0, rect.bottom() - 8.0),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(below)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(t("Where I am")))
+                    .clicked()
+                {
+                    self.busy = true;
+                    api.locate();
+                }
+                if self.busy {
+                    ui.spinner();
+                }
+            },
+        );
+        if self.marker.is_none() {
+            let text = painter.layout_no_wrap(
+                t("Click the map to mark the place.").into(),
+                egui::FontId::proportional(13.5),
+                palette::INK,
+            );
+            let place = egui::Rect::from_min_size(rect.min + egui::vec2(16.0, 12.0), text.size());
+            painter.rect_filled(place.expand2(egui::vec2(8.0, 4.0)), 5.0, palette::PAPER);
+            painter.galley(place.min, text, palette::INK);
+        }
     }
 }
 

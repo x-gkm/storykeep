@@ -25,7 +25,7 @@ use crate::panels::{
 };
 use crate::people::{self, SharingUi};
 use crate::state::{AppState, OpenBox, Room, Selection, Session, Toasts};
-use crate::ui::{muted, palette, primary_button, rename_title, small_caps, title};
+use crate::ui::{more_menu, muted, palette, primary_button, rename_title, small_caps, title};
 
 /// Wait this long after the last edit before sending a `PATCH`.
 const SAVE_DEBOUNCE_SECS: f64 = 0.6;
@@ -560,10 +560,39 @@ fn box_card(
                 {
                     close = true;
                 }
+                more_menu(ui, |ui| {
+                    // Where it stands on my table (anyone with the box arranges their own).
+                    if original.placement.is_some() && ui.button(t("To the middle")).clicked() {
+                        place = Some(None);
+                    }
+                    if original.role.can_add()
+                        && !original.is_sealed()
+                        && ui.button(t("Recently deleted")).clicked()
+                    {
+                        editor.tab = Tab::Add;
+                        items::open_trash(&original, &mut items_ui);
+                    }
+                    if !is_owner
+                        && ui
+                            .button(
+                                egui::RichText::new(t("Remove from my table\u{2026}"))
+                                    .color(palette::ERROR),
+                            )
+                            .clicked()
+                    {
+                        editor.confirm_delete = Some(id);
+                    }
+                    ui.label(
+                        muted(t("Drag the box to move it \u{00b7} turn it by the brass knob"))
+                            .small(),
+                    );
+                });
             });
         });
         let subtitle = if is_owner {
             t("Your memory box").to_owned()
+        } else if original.role.can_edit() {
+            tf("Shared by {}", &[&original.owner.display_name])
         } else {
             tf(
                 "Shared by {} \u{00b7} {}",
@@ -590,24 +619,17 @@ fn box_card(
                 ui.label(egui::RichText::new(here).small());
             });
         }
-        // Where it stands on my table (anyone with the box arranges their own table).
-        ui.horizontal(|ui| {
-            ui.label(muted(t("Drag the box to move it \u{00b7} turn it by the brass knob")).small());
-            if original.placement.is_some()
-                && ui
-                    .small_button(t("To the middle"))
-                    .on_hover_text(t("Put the box in the middle of the table"))
-                    .clicked()
-            {
-                place = Some(None);
-            }
-        });
         ui.add_space(6.0);
 
         if original.role.can_edit() {
             ui.horizontal(|ui| {
                 let e = &mut *editor;
-                ui.selectable_value(&mut e.tab, Tab::Add, t("Add"));
+                if ui
+                    .selectable_value(&mut e.tab, Tab::Add, t("Add"))
+                    .clicked()
+                {
+                    items::close_trash(&mut items_ui);
+                }
                 ui.selectable_value(&mut e.tab, Tab::Customize, t("Customize"));
                 if is_owner {
                     ui.selectable_value(&mut e.tab, Tab::Sharing, t("Share"));
@@ -632,7 +654,10 @@ fn box_card(
             }),
             Tab::Sharing => people::sharing_ui(ui, &original, open.detail_for(id), &mut sharing_ui),
         }
-        if !is_owner && let Some(me) = session.my_id() {
+        if !is_owner
+            && editor.confirm_delete == Some(id)
+            && let Some(me) = session.my_id()
+        {
             ui.add_space(10.0);
             ui.separator();
             leave_ui(ui, &original, me, &mut editor, &api);
@@ -732,16 +757,6 @@ const PRESETS: [Preset; 5] = [
 
 /// Edits `b` in place; ranges mirror `Appearance::validate` exactly.
 fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api: &Api) {
-    section(ui, t("Name"));
-    ui.add(
-        egui::TextEdit::singleline(&mut b.name)
-            .char_limit(limits::BOX_NAME_MAX)
-            .desired_width(f32::INFINITY),
-    );
-    if b.name.trim().is_empty() {
-        ui.colored_label(palette::ERROR, t("Give the box a name to save it"));
-    }
-
     section(ui, t("Style"));
     ui.horizontal_wrapped(|ui| {
         for style in BoxStyle::ALL {
@@ -810,30 +825,23 @@ fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api
     }
 }
 
-/// For a box shared with me: take it off my table (the owner keeps it and can share it again).
+/// Asks before a box shared with me is taken off my table.
 fn leave_ui(ui: &mut egui::Ui, b: &MemoryBox, me: Uuid, editor: &mut EditorUi, api: &Api) {
     let id = b.id;
-    if editor.confirm_delete == Some(id) {
-        ui.label(tf(
-            "Take \u{201c}{}\u{201d} off your table? {} keeps it and could share it again.",
-            &[&b.name, &b.owner.display_name],
-        ));
-        ui.horizontal(|ui| {
-            if ui.add(primary_button(t("Remove"))).clicked() {
-                api.leave_box(id, me);
-                editor.deleting = Some(id);
-                editor.confirm_delete = None;
-            }
-            if ui.button(t("Keep it")).clicked() {
-                editor.confirm_delete = None;
-            }
-        });
-    } else if ui
-        .button(egui::RichText::new(t("Remove from my table\u{2026}")).color(palette::ERROR))
-        .clicked()
-    {
-        editor.confirm_delete = Some(id);
-    }
+    ui.label(tf(
+        "Take \u{201c}{}\u{201d} off your table? {} keeps it and could share it again.",
+        &[&b.name, &b.owner.display_name],
+    ));
+    ui.horizontal(|ui| {
+        if ui.add(primary_button(t("Remove"))).clicked() {
+            api.leave_box(id, me);
+            editor.deleting = Some(id);
+            editor.confirm_delete = None;
+        }
+        if ui.button(t("Keep it")).clicked() {
+            editor.confirm_delete = None;
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------

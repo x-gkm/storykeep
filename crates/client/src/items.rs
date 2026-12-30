@@ -30,7 +30,10 @@ use crate::lang::{t, tf};
 use crate::map::{self, Picker};
 use crate::panels::{PanelContext, PanelKind, PanelPass, Panels, card, panel_ctx, scroll_area};
 use crate::state::{AppState, arrived, OpenBox, Room, Selection, Session, Toasts, Undo};
-use crate::ui::{field_label, kept_for, muted, purge_button, palette, primary_button, short_date, title};
+use crate::ui::{
+    UiToggles, choice, field_label, kept_for, more_menu, muted, palette, primary_when, purge_button, short_date,
+    title,
+};
 
 /// Most room a note's text takes on the item card (points): the card doesn't scroll,
 /// the text does when it is longer.
@@ -91,10 +94,23 @@ pub struct ItemsState {
     /// Sealing the new note as a letter, and until when.
     seal_note: bool,
     letter: When,
-    /// Marking a place, instead of the forms for notes and photos.
+    /// What the form on the box card adds.
+    form: Form,
+    /// The place being marked.
     map: Option<Picker>,
     /// The box whose deleted items are listed, and those once loaded.
     trash: Option<(Uuid, Option<Vec<TrashedItem>>)>,
+    /// The item in hand shows how it lies, to change that without dragging.
+    arranging: bool,
+}
+
+/// What can be put into a box. One form at a time keeps the card small.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    #[default]
+    Note,
+    Photo,
+    Place,
 }
 
 /// Everything the item UI needs, bundled so the card system stays small.
@@ -115,6 +131,7 @@ pub struct ItemsPlugin;
 
 impl Plugin for ItemsPlugin {
     fn build(&self, app: &mut App) {
+        app.add_systems(Update, leave_trash.run_if(in_state(AppState::Room)));
         web::listen_for_dropped_files();
         app.init_resource::<ItemsState>()
             .add_systems(OnEnter(AppState::Room), take_up_draft)
@@ -263,11 +280,21 @@ fn place_item_card(
     open: Res<OpenBox>,
     layout: Res<BoxLayout>,
     beside: CardsBeside,
+    mut toggles: ResMut<UiToggles>,
+    mut held: Local<Option<Uuid>>,
     mut slide: Local<f32>,
     mut panels: ResMut<Panels>,
 ) {
+    // Whichever was opened last is seen: here an item picked up with the friends card open.
+    if *held != focus.selected {
+        *held = focus.selected;
+        if held.is_some() && toggles.people_open {
+            toggles.people_open = false;
+        }
+    }
     match in_hand(&focus, &selection, &room, &open).and_then(|b| Some((b, layout.position(b.id)?)))
     {
+        Some(_) if toggles.cover_left() => panels.hide(PanelKind::Item),
         Some((b, at)) => {
             let placement = beside.place(b, at, PanelKind::Item, -1.0, &panels, &mut slide);
             panels.show(PanelKind::Item, placement);
@@ -672,6 +699,10 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
                 {
                     p.focus.selected = None;
                 }
+                // Only looking: nothing to move or change.
+                if b.role.can_add() {
+                    more_menu(ui, |ui| item_menu(ui, b, &item, p));
+                }
             });
         });
         ui.label(
@@ -719,12 +750,13 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
                         egui::Image::new((id, egui::vec2(width, width * 0.75))).corner_radius(4),
                     );
                 }
-                ui.horizontal(|ui| {
-                    ui.label(muted(format!("{lat:.5}, {lon:.5}")).small());
-                    if ui.small_button(t("Open in Yandex Maps")).clicked() {
-                        web::open_elsewhere(&map::yandex_url(*lat, *lon));
-                    }
-                });
+                if ui
+                    .small_button(t("Open in Yandex Maps"))
+                    .on_hover_text(format!("{lat:.5}, {lon:.5}"))
+                    .clicked()
+                {
+                    web::open_elsewhere(&map::yandex_url(*lat, *lon));
+                }
             }
             ItemContent::Image { image, caption } => {
                 if let Some(ready) = p.cache.ready(image.id) {
@@ -744,95 +776,107 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
             }
         }
         reactions_ui(ui, b, &item, p);
-        // Only looking: nothing to move or change.
         if !b.role.can_add() {
             return;
         }
-        ui.add_space(4.0);
-        // Faces that are hard to drag onto (the lid's top faces away while the box
-        // is open) can be picked here too.
-        let now = item.transform.unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(muted(t("Put it")).small());
-            let mut surface = now.surface;
-            egui::ComboBox::from_id_salt(("surface", item.id))
-                .selected_text(t(surface.label()))
-                .show_ui(ui, |ui| {
-                    for s in ItemSurface::ALL {
-                        ui.selectable_value(&mut surface, s, t(s.label()));
-                    }
-                });
-            if surface != now.surface {
-                p.place.write(PlaceItem {
-                    box_id: b.id,
-                    item_id: item.id,
-                    // In the middle of its new face, on top of what is there.
-                    transform: ItemTransform {
-                        surface,
-                        x: 0.0,
-                        y: 0.0,
-                        layer: (top_layer(open, b.id) + 1).min(ItemTransform::MAX_LAYER),
-                        ..now
-                    },
-                });
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .small_button(t("Straighten"))
-                .on_hover_text(t("Turn it square to the box"))
-                .clicked()
-            {
-                p.place.write(PlaceItem {
-                    box_id: b.id,
-                    item_id: item.id,
-                    transform: ItemTransform { rotation: 0.0, ..now },
-                });
-            }
-            if ui.small_button(t("Normal size")).clicked() {
-                p.place.write(PlaceItem {
-                    box_id: b.id,
-                    item_id: item.id,
-                    transform: ItemTransform { scale: 1.0, ..now },
-                });
-            }
-            if !can_edit(b, &item, &p.session) {
-                return;
-            }
-            if !item.is_sealed() && ui.small_button(t("Edit")).clicked() {
-                p.state.editing = Some(EditDraft::of(&item));
-            }
-            if p.state.confirm_delete == Some(item.id) {
+        if p.state.arranging {
+            arrange_ui(ui, b, &item, open, p);
+        }
+        if p.state.confirm_delete == Some(item.id) {
+            ui.horizontal(|ui| {
                 if ui
-                    .small_button(egui::RichText::new(t("Yes, delete")).color(palette::ERROR))
+                    .button(egui::RichText::new(t("Yes, delete")).color(palette::ERROR))
                     .clicked()
                 {
                     p.api.delete_item(b.id, item.id);
                     p.state.deleting.insert(item.id);
                     p.state.confirm_delete = None;
                 }
-                if ui.small_button(t("No")).clicked() {
+                if ui.button(t("No")).clicked() {
                     p.state.confirm_delete = None;
                 }
-            } else if ui
-                .add_enabled(
-                    !p.state.deleting.contains(&item.id),
-                    egui::Button::new(t("Delete")).small(),
-                )
-                .clicked()
-            {
-                p.state.confirm_delete = Some(item.id);
-            }
-        });
-        ui.label(
-            muted(t(
-                "Drag it to move it, onto a wall too \u{00b7} drag it up past the open lid \
-                 to put it on top (the lid shuts), off the lid's front to put it back \
-                 inside \u{00b7} drag the brass knob to turn and resize"
-            ))
-            .small(),
-        );
+            });
+        }
     });
+}
+
+/// What can be done with the item in hand, behind its card's three dots.
+fn item_menu(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsUi) {
+    let mine = can_edit(b, item, &p.session);
+    if mine && !item.is_sealed() && ui.button(t("Edit")).clicked() {
+        p.state.editing = Some(EditDraft::of(item));
+    }
+    if ui
+        .selectable_label(p.state.arranging, t("Arrange"))
+        .clicked()
+    {
+        p.state.arranging = !p.state.arranging;
+    }
+    if mine
+        && ui
+            .add_enabled(
+                !p.state.deleting.contains(&item.id),
+                egui::Button::new(egui::RichText::new(t("Delete")).color(palette::ERROR)),
+            )
+            .clicked()
+    {
+        p.state.confirm_delete = Some(item.id);
+    }
+    ui.label(muted(t("Drag it to move it \u{00b7} the brass knob turns and resizes it")).small());
+}
+
+/// Which face the item lies on, its turn and its size. Faces that are hard to drag onto
+/// (the lid's top faces away while the box is open) can be picked here.
+fn arrange_ui(
+    ui: &mut egui::Ui,
+    b: &MemoryBox,
+    item: &BoxItem,
+    open: &OpenBox,
+    p: &mut ItemsUi,
+) {
+    let now = item.transform.unwrap_or_default();
+    let mut next = None;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(t("Put it"));
+        let mut surface = now.surface;
+        egui::ComboBox::from_id_salt(("surface", item.id))
+            .selected_text(t(surface.label()))
+            .show_ui(ui, |ui| {
+                for s in ItemSurface::ALL {
+                    ui.selectable_value(&mut surface, s, t(s.label()));
+                }
+            });
+        if surface != now.surface {
+            next = Some(ItemTransform {
+                surface,
+                // In the middle of its new face, on top of what is there.
+                x: 0.0,
+                y: 0.0,
+                layer: (top_layer(open, b.id) + 1).min(ItemTransform::MAX_LAYER),
+                ..now
+            });
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui
+            .small_button(t("Straighten"))
+            .on_hover_text(t("Turn it square to the box"))
+            .clicked()
+        {
+            next = Some(ItemTransform { rotation: 0.0, ..now });
+        }
+        if ui.small_button(t("Normal size")).clicked() {
+            next = Some(ItemTransform { scale: 1.0, ..now });
+        }
+    });
+    if let Some(transform) = next {
+        p.place.write(PlaceItem {
+            box_id: b.id,
+            item_id: item.id,
+            transform,
+        });
+    }
 }
 
 /// Most room the comments on an item take on its card before they scroll (points).
@@ -885,11 +929,12 @@ fn reactions_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsU
         |ui| {
             let ready = !s.commenting && !s.comment.1.trim().is_empty();
             let mut send = ui
-                .add_enabled(ready, egui::Button::new(t("Send")).small())
+                .add_enabled(ready, egui::Button::new(t("Send")))
                 .clicked();
             let r = ui.add(
                 egui::TextEdit::singleline(&mut s.comment.1)
                     .hint_text(t("Write a comment"))
+                    .margin(egui::Margin::symmetric(8, 6))
                     .char_limit(limits::COMMENT_MAX)
                     .desired_width(ui.available_width()),
             );
@@ -960,23 +1005,39 @@ fn heart_button(ui: &mut egui::Ui, mine: bool, count: usize) -> egui::Response {
         })
 }
 
+/// Shows what was taken out of the box lately, instead of the forms.
+pub fn open_trash(b: &MemoryBox, p: &mut ItemsUi) {
+    p.state.trash = Some((b.id, None));
+    p.api.load_box_trash(b.id);
+}
+
+/// Back to the forms.
+pub fn close_trash(p: &mut ItemsUi) {
+    p.state.trash = None;
+}
+
+/// Another box, or none: its list of deleted items isn't wanted any more.
+fn leave_trash(selection: Res<Selection>, mut state: ResMut<ItemsState>) {
+    if state
+        .trash
+        .as_ref()
+        .is_some_and(|(id, _)| selection.selected != Some(*id))
+    {
+        state.trash = None;
+    }
+}
+
 /// What was taken out of the box lately, to put back.
 fn trash_ui(ui: &mut egui::Ui, b: &MemoryBox, p: &mut ItemsUi) {
-    ui.add_space(6.0);
-    let shown = p.state.trash.as_ref().is_some_and(|(id, _)| *id == b.id);
-    let label = if shown {
-        t("Hide recently deleted")
-    } else {
-        t("Recently deleted")
-    };
-    if ui
-        .add(egui::Button::new(muted(label).small()).frame(false))
-        .clicked()
-    {
-        p.state.trash = (!shown).then_some((b.id, None));
-        if !shown {
-            p.api.load_box_trash(b.id);
-        }
+    let mut back = false;
+    ui.horizontal(|ui| {
+        field_label(ui, t("Recently deleted"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            back = ui.small_button(t("Back")).clicked();
+        });
+    });
+    if back {
+        p.state.trash = None;
         return;
     }
     let ItemsState {
@@ -1103,9 +1164,7 @@ fn edit_item_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsU
         } else {
             t("Save")
         };
-        if ui
-            .add_enabled(save.is_some() && !p.state.saving, primary_button(label))
-            .clicked()
+        if primary_when(ui, save.is_some() && !p.state.saving, label).clicked()
             && let Some(mut req) = save
         {
             // Having seen their version, mine may replace that one (but no later one).
@@ -1167,30 +1226,46 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
         ui.add_space(4.0);
     }
 
-    if p.state.map.is_some() {
-        ui.horizontal(|ui| {
-            field_label(ui, t("Mark a place"));
-            if ui.small_button(t("Cancel")).clicked() {
-                p.state.map = None;
-            }
-        });
-        if let Some(map) = &mut p.state.map
-            && let Some((name, lat, lon)) = map.ui(ui, &mut p.cache, &mut p.textures, &p.api)
-        {
-            p.api.create_item(
-                b.id,
-                &CreateItemRequest::Place {
-                    name,
-                    lat,
-                    lon,
-                    transform: Some(new_item_transform(open, &p.shut, b.id, 0)),
-                },
-            );
-        }
+    if p.state.trash.as_ref().is_some_and(|(id, _)| *id == b.id) {
+        trash_ui(ui, b, p);
         return;
     }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 18.0;
+        for (form, name) in [
+            (Form::Note, "Note"),
+            (Form::Photo, "Photo"),
+            (Form::Place, "Place"),
+        ] {
+            if choice(ui, p.state.form == form, t(name)) {
+                p.state.form = form;
+            }
+        }
+    });
+    ui.add_space(4.0);
+    match p.state.form {
+        Form::Note => note_form(ui, b, open, p),
+        Form::Photo => photo_form(ui, b, p),
+        Form::Place => place_form(ui, b, open, p),
+    }
+}
 
-    field_label(ui, t("Write a note"));
+fn place_form(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi) {
+    let map = p.state.map.get_or_insert_with(Picker::default);
+    if let Some((name, lat, lon)) = map.ui(ui, &mut p.cache, &mut p.textures, &p.api) {
+        p.api.create_item(
+            b.id,
+            &CreateItemRequest::Place {
+                name,
+                lat,
+                lon,
+                transform: Some(new_item_transform(open, &p.shut, b.id, 0)),
+            },
+        );
+    }
+}
+
+fn note_form(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi) {
     let s = &mut *p.state;
     ui.add(
         egui::TextEdit::singleline(&mut s.new_title)
@@ -1213,10 +1288,7 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
         && !s.adding_note
         && opens_at != Some(None);
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(ready, primary_button(t("Tuck It In")))
-            .clicked()
-        {
+        if primary_when(ui, ready, t("Tuck It In")).clicked() {
             s.adding_note = true;
             p.api.create_item(
                 b.id,
@@ -1232,9 +1304,9 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
             ui.spinner();
         }
     });
+}
 
-    ui.add_space(10.0);
-    field_label(ui, t("Add a photo"));
+fn photo_form(ui: &mut egui::Ui, b: &MemoryBox, p: &mut ItemsUi) {
     ui.add(
         egui::TextEdit::singleline(&mut p.state.image_caption)
             .hint_text(t("Caption (optional)"))
@@ -1259,9 +1331,6 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
             ui.spinner();
             ui.label(muted(tf("uploading {}\u{2026}", &[&uploading])));
         }
-        if ui.button(t("Mark a place\u{2026}")).clicked() {
-            p.state.map = Some(Picker::default());
-        }
     });
     if let Some(u) = p.state.usage {
         let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
@@ -1280,5 +1349,4 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
         };
         ui.label(text.small());
     }
-    trash_ui(ui, b, p);
 }
