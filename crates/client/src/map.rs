@@ -11,6 +11,7 @@ use crate::api::Api;
 use crate::images::{ImageCache, Source};
 use crate::lang::{t, tf};
 use crate::panels::keep_wheel;
+use crate::typing;
 use crate::ui::{palette, primary_when};
 
 pub const TILE: f64 = 256.0;
@@ -40,7 +41,9 @@ pub fn tile_url(z: u32, x: i64, y: i64) -> String {
 
 /// Where a tile is kept in the [`ImageCache`].
 fn tile_key(z: u32, x: i64, y: i64) -> Uuid {
-    Uuid::from_u128((0x7469_6c65_u128 << 96) | ((z as u128) << 64) | ((x as u128) << 32) | y as u128)
+    Uuid::from_u128(
+        (0x7469_6c65_u128 << 96) | ((z as u128) << 64) | ((x as u128) << 32) | y as u128,
+    )
 }
 
 /// Where the map picture of a place is kept in the [`ImageCache`].
@@ -153,28 +156,37 @@ impl Picker {
         api: &Api,
     ) -> Option<(String, f64, f64)> {
         let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let ready = !self.busy && !self.query.trim().is_empty();
-            let mut go = ui
-                .add_enabled(ready, egui::Button::new(t("Search")))
-                .clicked();
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text(t("Town, address or map link"))
-                    .margin(egui::Margin::symmetric(8, 6))
-                    .desired_width(ui.available_width()),
-            );
-            go |= ready && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if go {
-                self.found.clear();
-                if let Some((lat, lon)) = parse_position(&self.query) {
-                    self.go(lat, lon);
-                } else {
-                    self.busy = true;
-                    api.search_place(self.query.trim().to_owned());
+        ui.allocate_ui_with_layout(
+            row,
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let ready = !self.busy && !self.query.trim().is_empty();
+                let mut go = ui
+                    .add_enabled(ready, egui::Button::new(t("Search")))
+                    .clicked();
+                let (_, enter) = typing::singleline(
+                    ui,
+                    &mut self.query,
+                    t("Town, address or map link"),
+                    300,
+                    |edit| {
+                        edit.hint_text(t("Town, address or map link"))
+                            .margin(egui::Margin::symmetric(8, 6))
+                            .desired_width(f32::INFINITY)
+                    },
+                );
+                go |= ready && enter;
+                if go {
+                    self.found.clear();
+                    if let Some((lat, lon)) = parse_position(&self.query) {
+                        self.go(lat, lon);
+                    } else {
+                        self.busy = true;
+                        api.search_place(self.query.trim().to_owned());
+                    }
                 }
-            }
-        });
+            },
+        );
         if let Some(note) = &self.note {
             ui.colored_label(palette::ERROR, note);
         }
@@ -199,12 +211,16 @@ impl Picker {
         // Nothing to name before there is a place.
         self.marker?;
         ui.add_space(4.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut self.name)
-                .hint_text(t("Name of the place"))
-                .char_limit(limits::NOTE_TITLE_MAX)
-                .margin(egui::Margin::symmetric(8, 6))
-                .desired_width(f32::INFINITY),
+        typing::singleline(
+            ui,
+            &mut self.name,
+            t("Name of the place"),
+            limits::NOTE_TITLE_MAX,
+            |edit| {
+                edit.hint_text(t("Name of the place"))
+                    .margin(egui::Margin::symmetric(8, 6))
+                    .desired_width(f32::INFINITY)
+            },
         );
         let ready = !self.name.trim().is_empty() && !self.adding;
         let add = primary_when(ui, ready, t("Put it in the box")).clicked();
@@ -321,10 +337,16 @@ impl Picker {
         for (i, (text, by)) in [("+", 1), ("\u{2212}", -1)].into_iter().enumerate() {
             let at = corner + egui::vec2(0.0, i as f32 * 32.0);
             if ui
-                .put(egui::Rect::from_min_size(at, button), egui::Button::new(text))
+                .put(
+                    egui::Rect::from_min_size(at, button),
+                    egui::Button::new(text),
+                )
                 .clicked()
             {
-                self.zoom = self.zoom.saturating_add_signed(by).clamp(MIN_ZOOM, MAX_ZOOM);
+                self.zoom = self
+                    .zoom
+                    .saturating_add_signed(by)
+                    .clamp(MIN_ZOOM, MAX_ZOOM);
             }
         }
         let below = egui::Rect::from_min_max(

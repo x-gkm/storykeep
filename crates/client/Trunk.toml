@@ -17,8 +17,16 @@ backend = "http://127.0.0.1:3030/api/"
 backend = "ws://127.0.0.1:3030/api/events/socket"
 ws = true
 
-# The program is over 25 MB; the server sends it compressed (`routes/static_files.rs`).
+# The program is over 25 MB; the server sends the compressed copies made here
+# (`routes/static_files.rs`). Brotli's are a third smaller; without the tool there is gzip.
 [[hooks]]
 stage = "post_build"
 command = "sh"
-command_arguments = ["-c", "[ \"$TRUNK_PROFILE\" != release ] || gzip -9 -k -f \"$TRUNK_STAGING_DIR\"/*.js \"$TRUNK_STAGING_DIR\"/*.wasm"]
+command_arguments = ["-c", """
+[ "$TRUNK_PROFILE" = release ] || exit 0
+cd "$TRUNK_STAGING_DIR" || exit 1
+for f in *.js *.wasm assets/models/*.glb assets/fonts/*.ttf assets/textures/*.svg; do
+  gzip -9 -k -f "$f" || exit 1
+  if command -v brotli >/dev/null; then brotli -q 11 --lgwin=24 -k -f "$f" || exit 1; fi
+done
+"""]

@@ -14,7 +14,8 @@ use storykeep_server::{
 use storykeep_shared::{
     ApiError, BoxDetail, BoxItem, BoxPresence, BoxRole, BoxShare, BoxStyle, CLIENT_ID_HEADER,
     Connection, ConnectionStatus, ErrorCode, EventTicket, ImageInfo, ImageUsage, ItemContent,
-    MAX_USER_IMAGE_BYTES, Me, MemoryBox, PublicUser, ServerEvent, TrashedBox, TrashedItem,
+    MAX_USER_IMAGE_BYTES, Me, MemoryBox, PublicUser, ServerEvent, TrashedBox, TrashedFrom,
+    TrashedItem, limits,
 };
 use uuid::Uuid;
 use warp::{
@@ -368,6 +369,18 @@ async fn duplicate_username_and_find_name_conflict() {
         .await
         .expect(StatusCode::CONFLICT);
     assert!(r.error().message.contains("find_name"));
+    // Nor one that only looks the same.
+    c.post(
+        "/api/auth/register",
+        &json!({
+            "username": format!("{p}_bob3"),
+            "password": "correct horse",
+            "display_name": "Bob 3",
+            "find_name": format!("{p}   bob"),
+        }),
+    )
+    .await
+    .expect(StatusCode::CONFLICT);
     // Validation.
     c.post(
         "/api/auth/register",
@@ -1689,6 +1702,41 @@ async fn hearts_and_comments() {
 }
 
 #[tokio::test]
+async fn a_box_is_shared_with_ten_people_at_most() {
+    use StatusCode as S;
+    let api = setup_or_skip!();
+    let p = prefix();
+    let (mut owner, _) = Client::register(&api, &p, "owner").await;
+    let b = owner.create_box("full").await;
+    let mut ids = Vec::new();
+    for i in 0..=limits::BOX_PEOPLE_MAX {
+        let name = format!("f{i}");
+        let (mut friend, me) = Client::register(&api, &p, &name).await;
+        connect(&mut owner, &mut friend, &me.find_name).await;
+        ids.push(me.id);
+    }
+    let url = |id: &Uuid| format!("/api/boxes/{}/shares/{id}", b.id);
+    let role = json!({"role": "viewer"});
+    let (last, first) = ids.split_last().unwrap();
+    for id in first {
+        owner.put(&url(id), &role).await.expect(S::NO_CONTENT);
+    }
+    let r = owner.put(&url(last), &role).await.expect(S::CONFLICT);
+    assert!(r.error().message.contains("at most 10"));
+    // Those who have it can still be given another role, and a place that is freed taken.
+    let editor = json!({"role": "editor"});
+    owner
+        .put(&url(&first[0]), &editor)
+        .await
+        .expect(S::NO_CONTENT);
+    owner
+        .empty("DELETE", &url(&first[0]))
+        .await
+        .expect(S::NO_CONTENT);
+    owner.put(&url(last), &role).await.expect(S::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn deleted_things_can_be_put_back() {
     use StatusCode as S;
     let Some(state) = setup_state().await else {
@@ -1742,6 +1790,17 @@ async fn deleted_things_can_be_put_back() {
         .expect(S::OK)
         .json();
     assert_eq!(back, f);
+
+    // One list over all boxes says the same, and where each belongs.
+    let all = |r: Resp| -> Vec<(Uuid, Uuid)> {
+        r.expect(S::OK)
+            .json::<Vec<TrashedFrom>>()
+            .iter()
+            .map(|t| (t.box_id, t.gone.item.id))
+            .collect()
+    };
+    assert_eq!(all(owner.get("/api/trash/items").await), [(b.id, a.id)]);
+    assert!(all(friend.get("/api/trash/items").await).is_empty());
 
     // The whole box: off both tables, and back with its contents and shares.
     friend
@@ -1919,6 +1978,8 @@ async fn a_time_capsule_opens_once_and_only_when_it_is_time() {
             .await
             .expect(S::CONFLICT);
         c.get(&format!("{url}/trash")).await.expect(S::CONFLICT);
+        let all: Vec<TrashedFrom> = c.get("/api/trash/items").await.expect(S::OK).json();
+        assert!(all.is_empty());
         c.post(
             &format!("{url}/items"),
             &json!({"kind": "note", "title": "late", "body": ""}),

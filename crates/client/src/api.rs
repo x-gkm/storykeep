@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use storykeep_shared::{
        BoxDetail, BoxItem, BoxPlacement, BoxPresence, BoxRole, CommentRequest, PresenceRequest,
-    ChangePasswordRequest, DeleteAccountRequest, ImageUsage, SealRequest, TrashedBox, TrashedItem, ConnectRequest, Connection, CreateBoxRequest,
+    ChangePasswordRequest, DeleteAccountRequest, ImageUsage, SealRequest, TrashedBox, TrashedFrom, TrashedItem, ConnectRequest, Connection, CreateBoxRequest,
     CreateItemRequest, ImageInfo, ItemTransform, LoginRequest, Me, MemoryBox, PublicUser,
     RegisterRequest, ServerEvent, ShareRequest, UpdateBoxRequest, UpdateItemRequest,
 };
@@ -104,6 +104,8 @@ pub enum ApiReply {
     AccountDeleted(ApiResult<()>),
     /// My deleted boxes.
     Trash(ApiResult<Vec<TrashedBox>>),
+    /// What was deleted from the boxes on my table.
+    TrashItems(ApiResult<Vec<TrashedFrom>>),
     BoxRestored(ApiResult<MemoryBox>),
     /// A box was sealed as a time capsule, or opened.
     BoxSealed {
@@ -583,6 +585,13 @@ impl Api {
             Body::Empty,
             Auth::Required,
             ApiReply::Trash,
+        );
+        self.spawn(
+            "GET",
+            "/api/trash/items".into(),
+            Body::Empty,
+            Auth::Required,
+            ApiReply::TrashItems,
         );
     }
 

@@ -77,11 +77,11 @@
       .paper h2 { margin: 20px 0 4px; font-size: 15px; color: #8c261a; }
       .paper .sub { margin: 2px 0 14px; font-size: 12px; letter-spacing: 0.12em; color: #4e3a2b; }
       .paper label { display: block; margin: 10px 0 3px; font-size: 14px; }
-      .paper input {
+      .paper :is(input, textarea) {
         width: 100%; box-sizing: border-box; padding: 9px 10px; font: 16px Lato, system-ui, sans-serif;
         color: inherit; background: #fffcf6; border: 1px solid #b9a682; border-radius: 6px;
       }
-      .paper :is(input, button):focus-visible { outline: 2px solid #b08846; outline-offset: 1px; }
+      .paper :is(input, textarea, button):focus-visible { outline: 2px solid #b08846; outline-offset: 1px; }
       .paper p { margin: 6px 0; font-size: 13px; color: #4e3a2b; }
       .paper .error { color: #a8321f; font-size: 14px; min-height: 1.2em; }
       .paper .good { color: #3f6b2e; font-size: 14px; }
@@ -96,6 +96,13 @@
       .paper button.plain { padding: 4px 2px; border: 0; background: none; color: #4e3a2b; font-size: 14px; }
       .paper button:disabled { opacity: 0.55; cursor: default; }
       #trouble { background: rgba(11, 6, 5, 0.82); pointer-events: auto; z-index: 10; }
+      /* What is written on a phone (`typing.rs`): at the top, where its keyboard isn't. */
+      #typing { inset: 0 0 auto; padding: 10px; z-index: 5; }
+      #typing .paper { margin: 0 auto; width: min(560px, 100%); padding: 10px 14px 12px; }
+      #typing label { margin: 0 0 5px; }
+      #typing .row { margin-top: 0; flex-wrap: nowrap; align-items: end; }
+      #typing :is(input, textarea) { flex: 1; min-width: 0; }
+      #typing textarea { height: 6.2em; resize: none; }
       #said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
     </style>
   </head>
@@ -160,6 +167,21 @@
         </form>
       </div>
     </div>
+
+    <!-- The text field of the scene being written in on a phone: see `typing.rs`. -->
+    <div class="over" id="typing" hidden>
+      <form class="paper" id="typing-form">
+        <label id="typing-label"></label>
+        <div class="row">
+          <input id="typing-line" autocomplete="off" enterkeyhint="done" aria-labelledby="typing-label" />
+          <textarea id="typing-lines" autocomplete="off" aria-labelledby="typing-label"></textarea>
+          <button type="submit" class="main" id="typing-done"></button>
+        </div>
+      </form>
+    </div>
+
+    <!-- egui looks for its own field for phone keyboards at every touch: it gets none. -->
+    <input id="egui_text_agent" disabled hidden style="display: none" />
 
     <div class="over" id="trouble" role="alertdialog" aria-labelledby="trouble-text" hidden>
       <div class="paper">
@@ -233,6 +255,99 @@
             $("storykeep").removeAttribute("data-loading");
           },
         };
+      })();
+      // Writing on phones (`typing.rs`): touching a text field of the scene opens a real one.
+      // It has to happen while the touch is handled, or no keyboard comes.
+      (function () {
+        const $ = (id) => document.getElementById(id);
+        const canvas = $("storykeep"), bar = $("typing");
+        const phone = matchMedia("(pointer: coarse)");
+        let fields = [], now = null, input = null, finger = null;
+        const finish = (enter) => {
+          if (!now || now.done) return;
+          now.text = input.value;
+          now.done = true;
+          now.enter = enter;
+          bar.hidden = true;
+          input.blur();
+        };
+        const open = (f) => {
+          finish(false);
+          now = { id: f.id, text: f.text, done: false, enter: false };
+          input = $(f.lines ? "typing-lines" : "typing-line");
+          $("typing-line").hidden = f.lines;
+          $("typing-lines").hidden = !f.lines;
+          $("typing-label").textContent = f.label;
+          $("typing-done").textContent = document.documentElement.lang === "tr" ? "Tamam" : "Done";
+          input.maxLength = f.limit;
+          input.value = f.text;
+          bar.hidden = false;
+          place();
+          input.focus({ preventScroll: true });
+          input.setSelectionRange(f.text.length, f.text.length);
+        };
+        // Inside a four-cornered field, given clockwise?
+        const inside = (corners, x, y) => corners && corners.every(([ax, ay], i) => {
+          const [bx, by] = corners[(i + 1) % 4];
+          return (bx - ax) * (y - ay) - (by - ay) * (x - ax) >= 0;
+        });
+        canvas.addEventListener("touchstart", (e) => {
+          const t = e.touches[0];
+          finger = e.touches.length === 1 ? { x: t.clientX, y: t.clientY, at: e.timeStamp } : null;
+        }, { passive: true });
+        canvas.addEventListener("touchend", (e) => {
+          const was = finger, t = e.changedTouches[0];
+          finger = null;
+          if (!was || e.timeStamp - was.at > 1200
+            || Math.hypot(t.clientX - was.x, t.clientY - was.y) > 15) return;
+          const c = canvas.getBoundingClientRect();
+          const f = fields.find((f) => inside(f.corners, was.x - c.left, was.y - c.top));
+          if (!f) return;
+          // No mouse events after it: they would take the keyboard back to the scene.
+          e.preventDefault();
+          if (now && !now.done && now.id === f.id) input.focus();
+          else open(f);
+        }, { passive: false });
+        $("typing-form").addEventListener("submit", (e) => {
+          e.preventDefault();
+          finish(false);
+        });
+        // The button doesn't take the keyboard first, which would end the writing twice.
+        $("typing-done").addEventListener("pointerdown", (e) => e.preventDefault());
+        for (const id of ["typing-line", "typing-lines"]) {
+          const i = $(id);
+          i.addEventListener("input", () => { if (now && !now.done && i === input) now.text = i.value; });
+          i.addEventListener("blur", () => { if (i === input) finish(false); });
+          // The program listens to the whole page's keys: these are not for it.
+          for (const type of ["keydown", "keyup", "keypress"]) {
+            i.addEventListener(type, (e) => {
+              e.stopPropagation();
+              if (type !== "keydown" || e.isComposing) return;
+              if (e.key === "Escape" || (e.key === "Enter" && id === "typing-line")) {
+                e.preventDefault();
+                finish(e.key === "Enter");
+              }
+            });
+          }
+        }
+        // iPhones move the page under the keyboard instead of making it smaller.
+        const view = window.visualViewport;
+        const place = () => { bar.style.top = (view ? Math.max(0, view.offsetTop) : 0) + "px"; };
+        if (view) for (const type of ["resize", "scroll"]) view.addEventListener(type, place);
+        Object.assign(window.storykeep, {
+          fields: (json) => {
+            fields = JSON.parse(json);
+            if (now && !fields.some((f) => f.id === now.id)) {
+              // What it was for is gone.
+              finish(false);
+              now = null;
+            }
+            const f = phone.matches && fields.find((f) => f.open);
+            if (f && !(now && now.id === f.id)) open(f);
+          },
+          typing: () => now && JSON.stringify(now),
+          typingHeard: () => { if (now && now.done) now = null; },
+        });
       })();
       // Zooming is for the scene, not the page. Ctrl + wheel, which is also how browsers
       // report a trackpad pinch, would scale the whole page; Safari has gesture events.

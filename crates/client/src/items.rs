@@ -30,9 +30,10 @@ use crate::lang::{t, tf};
 use crate::map::{self, Picker};
 use crate::panels::{PanelContext, PanelKind, PanelPass, Panels, card, panel_ctx, scroll_area};
 use crate::state::{AppState, arrived, OpenBox, Room, Selection, Session, Toasts, Undo};
+use crate::typing;
 use crate::ui::{
-    UiToggles, choice, field_label, kept_for, more_menu, muted, palette, primary_when, purge_button, short_date,
-    title,
+    Gone, UiToggles, choice, field_label, item_name, kept_for, more_menu, muted, palette,
+    primary_when, short_date, title, trash_row,
 };
 
 /// Most room a note's text takes on the item card (points): the card doesn't scroll,
@@ -931,14 +932,17 @@ fn reactions_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsU
             let mut send = ui
                 .add_enabled(ready, egui::Button::new(t("Send")))
                 .clicked();
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut s.comment.1)
+            let (_, enter) = typing::singleline(
+                ui,
+                &mut s.comment.1,
+                t("Write a comment"),
+                limits::COMMENT_MAX,
+                |edit| edit
                     .hint_text(t("Write a comment"))
                     .margin(egui::Margin::symmetric(8, 6))
-                    .char_limit(limits::COMMENT_MAX)
-                    .desired_width(ui.available_width()),
+                    .desired_width(f32::INFINITY),
             );
-            send |= ready && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            send |= ready && enter;
             if send {
                 s.commenting = true;
                 p.api
@@ -1061,30 +1065,12 @@ fn trash_ui(ui: &mut egui::Ui, b: &MemoryBox, p: &mut ItemsUi) {
     }
     scroll_area(ui, ("trash", b.id), COMMENTS_HEIGHT, |ui| {
         for gone in items {
-            let name = match &gone.item.content {
-                ItemContent::Note { title, body } if title.is_empty() => body.trim(),
-                ItemContent::Note { title, .. } => title,
-                ItemContent::Place { name, .. } => name,
-                ItemContent::Image { caption, .. } if caption.is_empty() => t("Photo"),
-                ItemContent::Image { caption, .. } => caption,
-            };
-            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-            ui.allocate_ui_with_layout(
-                row,
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    if purge_button(ui, confirm_purge, gone.item.id) {
-                        p.api.purge_item(b.id, gone.item.id);
-                    }
-                    if ui.small_button(t("Put back")).clicked() {
-                        p.api.restore_item(b.id, gone.item.id);
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(name.lines().next().unwrap_or_default()).truncate())
-                            .on_hover_text(tf("Deleted on {}", &[&short_date(&gone.deleted_at)]));
-                    });
-                },
-            );
+            let (id, name) = (gone.item.id, item_name(&gone.item));
+            match trash_row(ui, name, "", &gone.deleted_at, confirm_purge, id) {
+                Some(Gone::Back) => p.api.restore_item(b.id, id),
+                Some(Gone::ForGood) => p.api.purge_item(b.id, id),
+                None => {}
+            }
         }
     });
     ui.label(muted(kept_for()).small());
@@ -1097,16 +1083,22 @@ fn edit_item_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsU
     let mut save = None;
     match &item.content {
         ItemContent::Note { .. } => {
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.title)
+            typing::singleline(
+                ui,
+                &mut draft.title,
+                t("Title"),
+                limits::NOTE_TITLE_MAX,
+                |edit| edit
                     .hint_text(t("Title"))
-                    .char_limit(limits::NOTE_TITLE_MAX)
                     .desired_width(f32::INFINITY),
             );
             scroll_area(ui, ("note-edit", item.id), NOTE_TEXT_HEIGHT, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut draft.body)
-                        .char_limit(limits::NOTE_BODY_MAX)
+                typing::multiline(
+                    ui,
+                    &mut draft.body,
+                    t("Note"),
+                    limits::NOTE_BODY_MAX,
+                    |edit| edit
                         .desired_rows(4)
                         .desired_width(f32::INFINITY),
                 );
@@ -1119,10 +1111,13 @@ fn edit_item_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsU
             }
         }
         ItemContent::Place { .. } => {
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.title)
+            typing::singleline(
+                ui,
+                &mut draft.title,
+                t("Name of the place"),
+                limits::NOTE_TITLE_MAX,
+                |edit| edit
                     .hint_text(t("Name of the place"))
-                    .char_limit(limits::NOTE_TITLE_MAX)
                     .desired_width(f32::INFINITY),
             );
             if !draft.title.trim().is_empty() {
@@ -1133,10 +1128,13 @@ fn edit_item_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsU
             }
         }
         ItemContent::Image { .. } => {
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.caption)
+            typing::singleline(
+                ui,
+                &mut draft.caption,
+                t("Caption"),
+                limits::CAPTION_MAX,
+                |edit| edit
                     .hint_text(t("Caption"))
-                    .char_limit(limits::CAPTION_MAX)
                     .desired_width(f32::INFINITY),
             );
             save = Some(api::caption_update(draft.caption.trim().to_owned()));
@@ -1267,17 +1265,23 @@ fn place_form(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
 
 fn note_form(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi) {
     let s = &mut *p.state;
-    ui.add(
-        egui::TextEdit::singleline(&mut s.new_title)
+    typing::singleline(
+        ui,
+        &mut s.new_title,
+        t("Title (optional)"),
+        limits::NOTE_TITLE_MAX,
+        |edit| edit
             .hint_text(t("Title (optional)"))
-            .char_limit(limits::NOTE_TITLE_MAX)
             .margin(egui::Margin::symmetric(8, 6))
             .desired_width(f32::INFINITY),
     );
-    ui.add(
-        egui::TextEdit::multiline(&mut s.new_body)
+    typing::multiline(
+        ui,
+        &mut s.new_body,
+        t("What memories are you keeping safe?"),
+        limits::NOTE_BODY_MAX,
+        |edit| edit
             .hint_text(t("What memories are you keeping safe?"))
-            .char_limit(limits::NOTE_BODY_MAX)
             .desired_rows(3)
             .margin(egui::Margin::symmetric(8, 6))
             .desired_width(f32::INFINITY),
@@ -1307,10 +1311,13 @@ fn note_form(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi) 
 }
 
 fn photo_form(ui: &mut egui::Ui, b: &MemoryBox, p: &mut ItemsUi) {
-    ui.add(
-        egui::TextEdit::singleline(&mut p.state.image_caption)
+    typing::singleline(
+        ui,
+        &mut p.state.image_caption,
+        t("Caption (optional)"),
+        limits::CAPTION_MAX,
+        |edit| edit
             .hint_text(t("Caption (optional)"))
-            .char_limit(limits::CAPTION_MAX)
             .margin(egui::Margin::symmetric(8, 6))
             .desired_width(f32::INFINITY),
     );

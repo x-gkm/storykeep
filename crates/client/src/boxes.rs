@@ -14,7 +14,7 @@ use storykeep_shared::{Appearance, BoxDims, BoxPlacement, BoxRole, BoxStyle, Mem
 use uuid::Uuid;
 
 use crate::api::Api;
-use crate::lang::tf;
+use crate::lang::{t, tf};
 use crate::textures::{CONTACT_SHADOW_SCALE, contact_shadow};
 use crate::camera::{
     CameraControl, CameraInput, FocusCamera, OrbitCamera, PAN_LIMIT, wheel_lines,
@@ -24,6 +24,7 @@ use crate::editor::{PendingSaves, beside_box, box_card_placement};
 use crate::model::{BoxModel, BoxModels, spawn_model};
 use crate::panels::{PanelKind, PanelPlacement};
 use crate::state::{AppState, OpenBox, Room, Selection};
+use crate::typing;
 use crate::ui::{UiPointer, UiSet, palette};
 
 pub struct BoxesPlugin;
@@ -403,7 +404,13 @@ fn drag_box(
         return;
     };
     // A knob turns as soon as it is pulled; a box moves once it is clearly dragged.
-    let threshold = if d.turn.is_some() { 2.0 } else { 6.0 };
+    let threshold = if d.turn.is_some() {
+        2.0
+    } else if touches.iter().next().is_some() {
+        crate::panels::TOUCH_SLOP
+    } else {
+        6.0
+    };
     if !d.moved && screen.distance(d.press) > threshold {
         d.moved = true;
         control.moved = true;
@@ -1289,16 +1296,17 @@ impl Renaming {
 
     /// The field to type it in. Returns the new name when done; Escape leaves the old one.
     pub fn field(&mut self, ui: &mut egui::Ui, size: f32) -> Option<String> {
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut self.text)
-                .font(egui::FontId::new(size, crate::ui::heading_family()))
+        let label = t("Name of the box");
+        let limit = limits::BOX_NAME_MAX;
+        let (r, _) = typing::singleline(ui, &mut self.text, label, limit, |edit| {
+            edit.font(egui::FontId::new(size, crate::ui::heading_family()))
                 .text_color(palette::INK)
-                .char_limit(limits::BOX_NAME_MAX)
-                .desired_width(200.0),
-        );
+                .desired_width(200.0)
+        });
         if self.fresh {
             self.fresh = false;
             r.request_focus();
+            typing::open(&r);
             return None;
         }
         if !r.lost_focus() {

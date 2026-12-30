@@ -4,7 +4,6 @@ Son güncelleme: 30 Aralık 2026. Tik (`[x]`) = yapıldı ve denendi. Boş (`[ ]
 
 ## Sırada (daha yapılmadı)
 
-- [ ] Canlıya alma (Gökmen yapacak): Supabase + Render, adımlar `docs/deploy.md`
 - [ ] Canlı veritabanı için düzenli yedekleme
 - [ ] Gerçek telefonda deneme: akıcılık, not yazarken klavye, iki parmak hareketleri, "Bulunduğum yer"
 - [ ] iPhone / Safari'de deneme
@@ -18,6 +17,7 @@ Son güncelleme: 30 Aralık 2026. Tik (`[x]`) = yapıldı ve denendi. Boş (`[ ]
 - [x] Yerel adres uyarısız açılıyor: http://localhost:3030
 - [x] GitHub'a SSH ile bağlanıldı, dal gönderildi, pull request (#1) `main`'e birleştirildi
 - [x] `Dockerfile` ile sıfırdan tam derleme (Render da bunu kullanacak)
+- [x] Canlıya alındı (Gökmen)
 - [x] GitHub'da otomatik testler (CI) çalışıyor
 - [x] Deneme hesapları: `esra_demo`, `gokmen_demo`
 
@@ -29,12 +29,15 @@ Son güncelleme: 30 Aralık 2026. Tik (`[x]`) = yapıldı ve denendi. Boş (`[ ]
 - [x] Taşınan kutu kalkıyor, eğiliyor, ağırlığıyla masaya iniyor
 - [x] Kartlar büyütülüp küçültülebiliyor, yazıları net
 - [x] Silineni geri alma: hemen "Geri al", sonra 30 gün "Son silinenler", istenirse kalıcı silme
+- [x] Menüdeki "Son silinenler" silinen kutuları ve kutulardan silinenleri tek listede, kalan günle gösteriyor
 
 ## 3. Paylaşma ve birlikte kullanma
 
 - [x] Üç izin: bakar, ekler, düzenler (sunucuda denetleniyor, değişince ekrana hemen yansıyor)
 - [x] Kutuda o an kimin olduğu görünüyor
 - [x] Kalp ve yorum
+- [x] Bir kutu en fazla 10 kişiyle paylaşılabiliyor (sahibi hariç)
+- [x] Aynı kullanıcı adı veya bulunma adı ikinci kez alınamıyor (büyük/küçük harf, fazla boşluk ve görünmez karakter de sayılıyor)
 - [x] İki kişi aynı notu düzenlerse yazılar birbirini silmiyor
 
 ## 4. İçerik
@@ -63,13 +66,13 @@ Rapor projenin 2 Aralık'taki ilk sürümüne bakmıştı.
 
 Kritik ve yüksek:
 
-- [x] 1. Şifre değiştirme, diğer cihazlardan çıkış, hesap silme. Unutulan şifre: yönetici komutu (`docs/deploy.md`)
+- [x] 1. Şifre değiştirme, diğer cihazlardan çıkış, hesap silme. Unutulan şifre: yönetici komutu (`storykeep-server reset-password KULLANICI`)
 - [x] 2. Giriş, kayıt ve arama için deneme sınırı
 - [x] 3. Yükleme sınırı; fotoğraflar belleğe alınmadan parça parça gönderiliyor
 - [x] 4. Güvenli çerez varsayılan olarak açık
-- [x] 5. Güvenlik başlıkları (CSP, HSTS, çerçeve engeli) ve sıkıştırma (26 MB yerine 9 MB iniyor)
+- [x] 5. Güvenlik başlıkları (CSP, HSTS, çerçeve engeli) ve sıkıştırma (26 MB yerine 5-6 MB iniyor)
 - [x] 6. Sunucu düzgün kapanıyor (SIGTERM)
-- [x] 7. Yavaş bağlantı belleği şişiremiyor; tek sunucu kuralı `docs/deploy.md` içinde
+- [x] 7. Yavaş bağlantı belleği şişiremiyor; uygulama tek sunucuda çalışmalı
 - [x] 8. Hata ekranı: 3B yoksa, program inmezse veya çökerse açıklama ve "Yenile" düğmesi
 - [x] 9. İstekler zaman aşımına uğruyor, düğmeler kilitli kalmıyor
 - [x] 10. Sunucuya ulaşılamayınca boş masa yerine açıklama, kendiliğinden yeniden deneme
@@ -80,6 +83,7 @@ Kritik ve yüksek:
 Tasarım ve orta önemdekiler:
 
 - [x] Dik telefon ekranında kutu üstte, kart altta
+- [x] Telefonda kartlardaki düğmeler dokununca çalışıyor; yazı alanına dokununca telefonun kendi klavyesi açılıyor (Chrome'un telefon taklidinde denendi)
 - [x] İki parmakla eğme, parmak için daha geniş tutma alanı
 - [x] Yazı tipleri 1,5 MB yerine 0,14 MB, yüklenirken inen miktar görünüyor
 - [x] Gri yazılar daha koyu, hata bildirimleri kapatılana kadar duruyor

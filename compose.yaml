@@ -1,4 +1,4 @@
-# The whole app: HTTPS proxy, server, Postgres and image storage. See docs/deploy.md.
+# The whole app: HTTPS proxy, server, Postgres and image storage.
 #   cp .env.example .env   (and fill it in)
 #   docker compose up -d
 name: storykeep

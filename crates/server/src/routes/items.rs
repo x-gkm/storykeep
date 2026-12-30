@@ -1,10 +1,12 @@
 //! `/api/boxes/{id}/items`: notes and images inside a box.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sqlx::{PgExecutor, types::Json};
 use storykeep_shared::{
     BoxItem, CommentRequest, CreateItemRequest, ImageInfo, ItemComment, ItemContent, ItemTransform,
-    PublicUser, ServerEvent, TrashedItem, UpdateItemRequest, limits,
+    PublicUser, ServerEvent, TrashedFrom, TrashedItem, UpdateItemRequest, limits,
 };
 use uuid::Uuid;
 use warp::{Filter, filters::BoxedFilter, http::StatusCode, reply::Response};
@@ -275,6 +277,12 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and(auth(state.clone()))
         .and_then(|bid, iid, cid, s, sess| run(uncomment(s, sess, bid, iid, cid)));
 
+    let all_trash = warp::path!("trash" / "items")
+        .and(warp::get())
+        .and(with_state(state.clone()))
+        .and(auth(state.clone()))
+        .and_then(|s, sess| run(all_trash(s, sess)));
+
     let purge = warp::path!("boxes" / Uuid / "trash" / Uuid)
         .and(warp::delete())
         .and(csrf())
@@ -283,6 +291,8 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and_then(|bid, iid, s, sess| run(purge(s, sess, bid, iid)));
 
     let extras = trash
+        .or(all_trash)
+        .unify()
         .or(purge)
         .unify()
         .or(open)
@@ -613,6 +623,57 @@ async fn trash(state: AppState, sess: Session, box_id: Uuid) -> AppResult<Respon
         }
     }
     items.sort_by_key(|t| std::cmp::Reverse(t.deleted_at));
+    Ok(json(&items))
+}
+
+/// The same for all the boxes on the caller's table, for one list of everything deleted.
+async fn all_trash(state: AppState, sess: Session) -> AppResult<Response> {
+    let me = sess.user_id;
+    let candidates = sqlx::query!(
+        r#"SELECT b.id, b.name FROM memory_boxes b
+           WHERE b.deleted_at IS NULL
+             AND (b.owner_id = $1
+                  OR EXISTS (SELECT 1 FROM box_shares s WHERE s.box_id = b.id AND s.user_id = $1))
+             AND EXISTS (SELECT 1 FROM box_items i
+                         WHERE i.box_id = b.id AND i.deleted_at IS NOT NULL)"#,
+        me
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut boxes = HashMap::new();
+    for b in candidates {
+        match boxes::role_inside(&state.db, b.id, me).await {
+            Ok(role) => {
+                boxes.insert(b.id, (b.name, role));
+            }
+            // A sealed capsule keeps to itself; one just gone has nothing to show.
+            Err(AppError::Conflict(_) | AppError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let ids: Vec<Uuid> = boxes.keys().copied().collect();
+    let pick = Pick {
+        deleted: true,
+        ..Pick::default()
+    };
+    let mut items = Vec::new();
+    for row in load(&state.db, &ids, pick).await? {
+        let (Some(deleted_at), Some((name, role))) = (row.deleted_at, boxes.get(&row.box_id))
+        else {
+            continue;
+        };
+        if role.can_edit_item(row.author_id == me) {
+            items.push(TrashedFrom {
+                box_id: row.box_id,
+                box_name: name.clone(),
+                gone: TrashedItem {
+                    item: row.into_api()?,
+                    deleted_at,
+                },
+            });
+        }
+    }
+    items.sort_by_key(|t| std::cmp::Reverse(t.gone.deleted_at));
     Ok(json(&items))
 }
 

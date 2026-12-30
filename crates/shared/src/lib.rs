@@ -35,6 +35,8 @@ pub mod limits {
     pub const FIND_NAME_MIN: usize = 3;
     pub const FIND_NAME_MAX: usize = 64;
     pub const BOX_NAME_MAX: usize = 80;
+    /// People a box can be shared with (its owner not counted).
+    pub const BOX_PEOPLE_MAX: usize = 10;
     pub const NOTE_TITLE_MAX: usize = 120;
     pub const NOTE_BODY_MAX: usize = 20_000;
     pub const CAPTION_MAX: usize = 500;
@@ -675,6 +677,15 @@ pub struct CommentRequest {
 pub struct TrashedItem {
     pub item: BoxItem,
     pub deleted_at: DateTime<Utc>,
+}
+
+/// A deleted item and the box it can be put back into (`GET /api/trash/items`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrashedFrom {
+    pub box_id: Uuid,
+    pub box_name: String,
+    #[serde(flatten)]
+    pub gone: TrashedItem,
 }
 
 /// `GET /api/images/usage`: how much my images take up, and may.

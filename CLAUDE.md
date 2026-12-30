@@ -44,7 +44,8 @@ contributor, editor; table in `docs/api.md`). **Ask `BoxRole::can_add` / `can_ed
   `routes/events.rs`; client `live.rs`, applied where the data lives). **A handler that changes
   something others see must publish it** (`state.events.publish(users, &event, sess.client)`,
   `sess.client` so the change isn't echoed back to the tab that made it). See `docs/api.md`.
-- Deleting is soft (`deleted_at`, 30 days): new queries on `memory_boxes` / `box_items` must
+- A box is shared with at most `limits::BOX_PEOPLE_MAX` people. Names go through `validate::one_way`.
+- Deleting is soft (`deleted_at`, 30 days; the menu lists it all, `GET /api/trash` and `/api/trash/items`): new queries on `memory_boxes` / `box_items` must
   skip deleted rows.
 - Time capsules (boxes) and sealed letters (notes) share `Seal`: anything that returns or changes
   a box's items must go through `boxes::role_inside`, and nothing may leak a sealed body.
@@ -57,6 +58,11 @@ contributor, editor; table in `docs/api.md`). **Ask `BoxRole::can_add` / `can_ed
   than those in its `MAPS`.
 - Requests give up after a while (`web::give_up_after`); what is being written is kept in the browser
   (`drafts.rs`); lists leave out items of a kind the client doesn't know (`api::known`).
+- Text fields in the scene are only made with `typing::singleline` / `multiline`: on phones, touching one opens a
+  real field at the top of the page (`#typing` in `index.html`, opened by the page itself while it handles the
+  touch, or no keyboard would come), and its text goes into the egui one. A finger has no move before its press,
+  so `panels::aim_touches` finds the card under it before egui hears of the touch; less than
+  `panels::TOUCH_SLOP` of movement is a tap. Try it with Chrome's touch emulation *and* a phone's user agent.
 - Cards are drawn at the resolution they are seen at (`panels::density_for`). Upright phones get the box above
   and one card below (`panels::is_narrow`). Test pixel density with Chrome's `--force-device-scale-factor`: its
   device emulation leaves the canvas at 1×.
@@ -86,8 +92,11 @@ contributor, editor; table in `docs/api.md`). **Ask `BoxRole::can_add` / `can_ed
 - sqlx: queries use the compile-time macros; after changing SQL run
   `cargo sqlx prepare --workspace` with the DB up and commit `.sqlx/`. Builds without a DB use
   `SQLX_OFFLINE=true` (needed for `cargo check --workspace` when Postgres is down).
-- Deploy: `render.yaml` (Render + Supabase) or `compose.yaml` (own machine), see
-  `docs/deploy.md`.
+- Deploy: `render.yaml` (Render + Supabase) or `compose.yaml` (own machine). Run one server only: live
+  updates and rate limits are kept in its memory. A forgotten password:
+  `storykeep-server reset-password <username>` with `DATABASE_URL` set.
+- Release builds of the client leave `.br` and `.gz` copies next to the large files (`Trunk.toml`; Brotli needs
+  the `brotli` tool). The server sends those from `STATIC_DIR` too, and has hashed files cached for good.
 - Release: `build-release` → `target/release/storykeep-server`, one binary holding the
   API, migrations and the client (trunk release build of `dist/`, embedded by the server's
   `bundle` feature; `STATIC_DIR`, if set, still overrides it). Postgres and the S3 store stay

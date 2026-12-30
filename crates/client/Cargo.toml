@@ -49,8 +49,9 @@ bevy = { version = "0.20.1", default-features = false, features = [
 bevy_egui = { version = "0.43.1", default-features = false, features = [
     "render",
     "picking",
-    "default_fonts",
 ] }
+# egui's emoji only: its text fonts would be downloaded without ever being used.
+epaint_default_fonts = "0.36"
 # Must match `wasm-bindgen --version` from the nix dev shell exactly (see flake/web.nix).
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
