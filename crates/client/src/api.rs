@@ -4,11 +4,15 @@
 use bevy::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use storykeep_shared::{
-    BoxDetail, BoxItem, BoxPlacement, ConnectRequest, Connection, CreateBoxRequest,
+       BoxDetail, BoxItem, BoxPlacement, BoxPresence, BoxRole, CommentRequest, PresenceRequest,
+    ChangePasswordRequest, DeleteAccountRequest, ImageUsage, SealRequest, TrashedBox, TrashedItem, ConnectRequest, Connection, CreateBoxRequest,
     CreateItemRequest, ImageInfo, ItemTransform, LoginRequest, Me, MemoryBox, PublicUser,
-    RegisterRequest, ServerEvent, UpdateBoxRequest, UpdateItemRequest,
+    RegisterRequest, ServerEvent, ShareRequest, UpdateBoxRequest, UpdateItemRequest,
 };
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
+
+use crate::map::Found;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::web::{self, Body, DecodedImage, HttpFailure};
@@ -55,7 +59,8 @@ pub enum ApiReply {
     ShareChanged {
         box_id: Uuid,
         user: PublicUser,
-        shared: bool,
+        /// What they may do now; `None`: not shared with them any more.
+        role: Option<BoxRole>,
         result: ApiResult<()>,
     },
 
@@ -72,7 +77,52 @@ pub enum ApiReply {
         item_id: Uuid,
         result: ApiResult<()>,
     },
+    /// An item was given a comment, or lost one.
+    ItemCommented {
+        box_id: Uuid,
+        result: ApiResult<BoxItem>,
+    },
+    /// A deleted item is back in its box.
+    ItemRestored {
+        box_id: Uuid,
+        result: ApiResult<BoxItem>,
+    },
+    /// The deleted items of a box that I can put back.
+    BoxTrash {
+        box_id: Uuid,
+        result: ApiResult<Vec<TrashedItem>>,
+    },
+    /// Something was deleted for good: from the trash of a box, or a box of mine.
+    Purged {
+        box_id: Option<Uuid>,
+        result: ApiResult<()>,
+    },
+    /// How much my photos take up.
+    ImageUsage(ApiResult<ImageUsage>),
+    PasswordChanged(ApiResult<()>),
+    SignedOutElsewhere(ApiResult<()>),
+    AccountDeleted(ApiResult<()>),
+    /// My deleted boxes.
+    Trash(ApiResult<Vec<TrashedBox>>),
+    BoxRestored(ApiResult<MemoryBox>),
+    /// A box was sealed as a time capsule, or opened.
+    BoxSealed {
+        id: Uuid,
+        result: ApiResult<MemoryBox>,
+    },
+    /// Places found by name (see `map`), and where I am.
+    PlacesFound(Result<Vec<Found>, String>),
+    Located(Result<(f64, f64), String>),
+    /// Who has which of my boxes open.
+    Presence(ApiResult<Vec<BoxPresence>>),
+
     /// An item was moved (`PUT …/transform`).
+    ItemMoved {
+        box_id: Uuid,
+        item_id: Uuid,
+        result: ApiResult<BoxItem>,
+    },
+    /// An item was given a heart, or its letter opened.
     ItemPlaced {
         box_id: Uuid,
         result: ApiResult<BoxItem>,
@@ -101,6 +151,12 @@ pub enum ApiReply {
 
     /// Somebody (or I, in another tab) changed something (see `live`).
     Live(ServerEvent),
+    /// The live socket is open and requests carry its id.
+    LiveConnected,
+    /// The live socket dropped; it is being opened again.
+    LiveLost,
+    /// The server has a newer client than this one.
+    Outdated,
     /// The live socket is back after dropping: events may have been missed, so
     /// everything shown is fetched again.
     LiveReconnected,
@@ -155,6 +211,22 @@ async fn send_json<T: DeserializeOwned>(method: &str, path: &str, body: Body) ->
     };
     serde_json::from_str(text)
         .map_err(|e| HttpFailure::network(format!("Unexpected server response: {e}")))
+}
+
+/// `value` as a `T`, or nothing if it is of a kind this client doesn't know yet: a tab left
+/// open while the server got newer shows the rest.
+fn known<T: DeserializeOwned>(value: serde_json::Value) -> Option<T> {
+    serde_json::from_value(value)
+        .inspect_err(|e| warn!("left out something unknown: {e}"))
+        .ok()
+}
+
+/// Leaves items of an unknown kind out of the list `key` of `object`.
+fn known_items(mut object: serde_json::Value, key: &str) -> serde_json::Value {
+    if let Some(items) = object.get_mut(key).and_then(|v| v.as_array_mut()) {
+        items.retain(|i| known::<BoxItem>(i.clone()).is_some());
+    }
+    object
 }
 
 impl Api {
@@ -234,7 +306,12 @@ impl Api {
             "/api/boxes".into(),
             Body::Empty,
             Auth::Required,
-            ApiReply::Boxes,
+            |result: ApiResult<Vec<serde_json::Value>>| {
+                ApiReply::Boxes(result.map(|boxes| {
+                    let boxes = boxes.into_iter().map(|b| known_items(b, "on_lid"));
+                    boxes.filter_map(known).collect()
+                }))
+            },
         );
     }
 
@@ -286,18 +363,29 @@ impl Api {
             format!("/api/boxes/{id}"),
             Body::Empty,
             Auth::Required,
-            move |result| ApiReply::BoxDetail { id, result },
+            move |result: ApiResult<serde_json::Value>| ApiReply::BoxDetail {
+                id,
+                result: result.and_then(|detail| {
+                    let detail = known_items(known_items(detail, "on_lid"), "items");
+                    serde_json::from_value(detail)
+                        .map_err(|e| HttpFailure::network(format!("Unexpected server response: {e}")))
+                }),
+            },
         );
     }
 
-    pub fn set_share(&self, box_id: Uuid, user: PublicUser, shared: bool) {
-        let method = if shared { "PUT" } else { "DELETE" };
+    /// Shares a box with a friend (or changes their role); `None` takes it away again.
+    pub fn set_share(&self, box_id: Uuid, user: PublicUser, role: Option<BoxRole>) {
+        let (method, body) = match role {
+            Some(role) => ("PUT", json(&ShareRequest { role })),
+            None => ("DELETE", Body::Empty),
+        };
         let path = format!("/api/boxes/{box_id}/shares/{}", user.id);
-        self.spawn(method, path, Body::Empty, Auth::Required, move |result| {
+        self.spawn(method, path, body, Auth::Required, move |result| {
             ApiReply::ShareChanged {
                 box_id,
                 user,
-                shared,
+                role,
                 result,
             }
         });
@@ -343,7 +431,11 @@ impl Api {
             format!("/api/boxes/{box_id}/items/{item_id}/transform"),
             json(transform),
             Auth::Required,
-            move |result| ApiReply::ItemPlaced { box_id, result },
+            move |result| ApiReply::ItemMoved {
+                box_id,
+                item_id,
+                result,
+            },
         );
     }
 
@@ -361,6 +453,273 @@ impl Api {
         );
     }
 
+    /// Gives an item my heart, or takes it back.
+    pub fn heart_item(&self, box_id: Uuid, item_id: Uuid, on: bool) {
+        self.spawn(
+            if on { "PUT" } else { "DELETE" },
+            format!("/api/boxes/{box_id}/items/{item_id}/heart"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::ItemPlaced { box_id, result },
+        );
+    }
+
+    pub fn comment_item(&self, box_id: Uuid, item_id: Uuid, body: String) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{box_id}/items/{item_id}/comments"),
+            json(&CommentRequest { body }),
+            Auth::Required,
+            move |result| ApiReply::ItemCommented { box_id, result },
+        );
+    }
+
+    pub fn delete_comment(&self, box_id: Uuid, item_id: Uuid, comment: Uuid) {
+        self.spawn(
+            "DELETE",
+            format!("/api/boxes/{box_id}/items/{item_id}/comments/{comment}"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::ItemPlaced { box_id, result },
+        );
+    }
+
+    // --- my account ---------------------------------------------------------------------
+
+    pub fn change_password(&self, current: String, new: String) {
+        self.spawn(
+            "POST",
+            "/api/me/password".into(),
+            json(&ChangePasswordRequest { current, new }),
+            Auth::Required,
+            ApiReply::PasswordChanged,
+        );
+    }
+
+    pub fn sign_out_elsewhere(&self) {
+        self.spawn(
+            "DELETE",
+            "/api/me/sessions".into(),
+            Body::Empty,
+            Auth::Required,
+            ApiReply::SignedOutElsewhere,
+        );
+    }
+
+    pub fn delete_account(&self, password: String) {
+        self.spawn(
+            "DELETE",
+            "/api/me".into(),
+            json(&DeleteAccountRequest { password }),
+            Auth::Required,
+            ApiReply::AccountDeleted,
+        );
+    }
+
+    // --- deleted things ---------------------------------------------------------------
+
+    pub fn load_box_trash(&self, box_id: Uuid) {
+        self.spawn(
+            "GET",
+            format!("/api/boxes/{box_id}/trash"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::BoxTrash { box_id, result },
+        );
+    }
+
+    pub fn restore_item(&self, box_id: Uuid, item_id: Uuid) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{box_id}/items/{item_id}/restore"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::ItemRestored { box_id, result },
+        );
+    }
+
+    /// Deletes a deleted item for good.
+    pub fn purge_item(&self, box_id: Uuid, item_id: Uuid) {
+        self.spawn(
+            "DELETE",
+            format!("/api/boxes/{box_id}/trash/{item_id}"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::Purged {
+                box_id: Some(box_id),
+                result,
+            },
+        );
+    }
+
+    /// Deletes a deleted box for good.
+    pub fn purge_box(&self, id: Uuid) {
+        self.spawn(
+            "DELETE",
+            format!("/api/trash/{id}"),
+            Body::Empty,
+            Auth::Required,
+            |result| ApiReply::Purged {
+                box_id: None,
+                result,
+            },
+        );
+    }
+
+    pub fn load_usage(&self) {
+        self.spawn(
+            "GET",
+            "/api/images/usage".into(),
+            Body::Empty,
+            Auth::Required,
+            ApiReply::ImageUsage,
+        );
+    }
+
+    pub fn load_trash(&self) {
+        self.spawn(
+            "GET",
+            "/api/trash".into(),
+            Body::Empty,
+            Auth::Required,
+            ApiReply::Trash,
+        );
+    }
+
+    pub fn restore_box(&self, id: Uuid) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{id}/restore"),
+            Body::Empty,
+            Auth::Required,
+            ApiReply::BoxRestored,
+        );
+    }
+
+    // --- time capsules, letters ---------------------------------------------------------
+
+    pub fn seal_box(&self, id: Uuid, opens_at: DateTime<Utc>) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{id}/seal"),
+            json(&SealRequest { opens_at }),
+            Auth::Required,
+            move |result| ApiReply::BoxSealed { id, result },
+        );
+    }
+
+    pub fn open_capsule(&self, id: Uuid) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{id}/open"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::BoxSealed { id, result },
+        );
+    }
+
+    pub fn open_letter(&self, box_id: Uuid, item_id: Uuid) {
+        self.spawn(
+            "POST",
+            format!("/api/boxes/{box_id}/items/{item_id}/open"),
+            Body::Empty,
+            Auth::Required,
+            move |result| ApiReply::ItemPlaced { box_id, result },
+        );
+    }
+
+    // --- maps ---------------------------------------------------------------------------
+
+    /// Fetches a picture from another site into the image cache.
+    pub fn load_picture(&self, key: Uuid, url: String) {
+        let tx = self.tx.clone();
+        spawn_local(async move {
+            let result = async {
+                let response = web::fetch_elsewhere(&url).await?;
+                web::decode_image(web::response_blob(&response).await?).await
+            }
+            .await;
+            let _ = tx
+                .send(ApiReply::ImageLoaded {
+                    image_id: key,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    /// Draws the map picture of a place into the image cache.
+    pub fn load_map(&self, key: Uuid, lat: f64, lon: f64) {
+        let tx = self.tx.clone();
+        spawn_local(async move {
+            let result = web::render_map(lat, lon).await;
+            let _ = tx
+                .send(ApiReply::ImageLoaded {
+                    image_id: key,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn search_place(&self, query: String) {
+        #[derive(serde::Deserialize)]
+        struct Hit {
+            display_name: String,
+            lat: String,
+            lon: String,
+        }
+        let tx = self.tx.clone();
+        spawn_local(async move {
+            let result = async {
+                let url = format!(
+                    "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=4&accept-language={}&q={}",
+                    crate::lang::get().code(),
+                    js_sys::encode_uri_component(&query)
+                );
+                let response = web::fetch_elsewhere(&url).await?;
+                let text = web::response_text(&response).await?;
+                let hits: Vec<Hit> = serde_json::from_str(&text)
+                    .map_err(|e| HttpFailure::network(e.to_string()))?;
+                Ok::<_, HttpFailure>(hits)
+            }
+            .await
+            .map(|hits| {
+                hits.into_iter()
+                    .filter_map(|h| {
+                        Some(Found {
+                            name: h.display_name,
+                            lat: h.lat.parse().ok()?,
+                            lon: h.lon.parse().ok()?,
+                        })
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(ApiReply::PlacesFound(result)).await;
+        });
+    }
+
+    pub fn locate(&self) {
+        let tx = self.tx.clone();
+        web::locate(move |result| {
+            let _ = tx.try_send(ApiReply::Located(result));
+        });
+    }
+
+    // --- presence ---------------------------------------------------------------------
+
+    /// Tells the others which box is open here.
+    pub fn set_presence(&self, box_id: Option<Uuid>) {
+        self.spawn(
+            "PUT",
+            "/api/presence".into(),
+            json(&PresenceRequest { box_id }),
+            Auth::Required,
+            ApiReply::Presence,
+        );
+    }
+
     // --- images -----------------------------------------------------------------------
 
     /// Opens the file picker; the chosen image is uploaded and reported as
@@ -375,18 +734,12 @@ impl Api {
     pub fn upload_image(&self, box_id: Uuid, file: web_sys::File, caption: String) {
         let tx = self.tx.clone();
             spawn_local(async move {
-                let result = match web::check_image_file(&file) {
-                    Err(msg) => Err(HttpFailure::network(msg)),
-                    Ok(()) => {
-                        let _ = tx.send(ApiReply::UploadStarted { box_id }).await;
-                        match web::image_form(&file) {
-                            Ok(form) => {
-                                send_json::<ImageInfo>("POST", "/api/images", Body::Form(form))
-                                    .await
-                            }
-                            Err(e) => Err(e),
-                        }
+                let _ = tx.send(ApiReply::UploadStarted { box_id }).await;
+                let result = match web::image_form(&file).await {
+                    Ok(form) => {
+                        send_json::<ImageInfo>("POST", "/api/images", Body::Form(form)).await
                     }
+                    Err(e) => Err(e),
                 };
                 let expired = matches!(&result, Err(e) if e.is_unauthorized());
                 let _ = tx
@@ -464,7 +817,7 @@ pub fn note_update(title: String, body: String) -> UpdateItemRequest {
     UpdateItemRequest {
         title: Some(title),
         body: Some(body),
-        caption: None,
+        ..default()
     }
 }
 
@@ -475,11 +828,3 @@ pub fn caption_update(caption: String) -> UpdateItemRequest {
     }
 }
 
-/// Full update of everything the editor controls.
-pub fn box_update(b: &MemoryBox) -> UpdateBoxRequest {
-    UpdateBoxRequest {
-        name: Some(b.name.trim().to_owned()),
-        style: Some(b.style),
-        appearance: Some(b.appearance.clone()),
-    }
-}

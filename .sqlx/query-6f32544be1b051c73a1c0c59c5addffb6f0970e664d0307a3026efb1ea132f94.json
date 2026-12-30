@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM box_placements p USING memory_boxes m\n           WHERE p.box_id = m.id\n             AND ((m.owner_id = $1 AND p.user_id = $2) OR (m.owner_id = $2 AND p.user_id = $1))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6f32544be1b051c73a1c0c59c5addffb6f0970e664d0307a3026efb1ea132f94"
+}

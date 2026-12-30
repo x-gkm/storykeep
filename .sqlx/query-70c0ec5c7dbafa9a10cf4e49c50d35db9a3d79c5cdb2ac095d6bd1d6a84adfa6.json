@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE box_items SET seal_opened_at = now(), updated_at = now()\n           WHERE id = $1 AND box_id = $2 AND deleted_at IS NULL\n             AND sealed_until <= now() AND seal_opened_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "70c0ec5c7dbafa9a10cf4e49c50d35db9a3d79c5cdb2ac095d6bd1d6a84adfa6"
+}

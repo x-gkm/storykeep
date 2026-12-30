@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use storykeep_server::{
-    AppState, app, config::Config, routes::static_files::Client, spawn_background_tasks,
+    AppState, account, app, config::Config, routes::static_files::Client, spawn_background_tasks,
+    state::connect_db,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -15,9 +16,28 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {}
+        ["reset-password", username] => {
+            let url = std::env::var("DATABASE_URL").context("DATABASE_URL is not set")?;
+            let db = connect_db(&url, 1).await?;
+            let new = account::reset_password(&db, username).await?;
+            println!("New password of {username}: {new}");
+            return Ok(());
+        }
+        _ => bail!("usage: storykeep-server [reset-password <username>]"),
+    }
+
     let config = Config::from_env()?;
     let state = AppState::init(&config).await?;
     spawn_background_tasks(state.clone());
+
+    if config.cookie_secure {
+        tracing::info!("session cookies need HTTPS (COOKIE_SECURE=false to allow plain HTTP)");
+    } else if !config.bind_addr.ip().is_loopback() {
+        tracing::warn!("COOKIE_SECURE is off: session cookies can be read on the way");
+    }
 
     let client = client(config.static_dir.clone());
 
@@ -26,12 +46,31 @@ async fn main() -> Result<()> {
     warp::serve(app(state, client))
         .incoming(listener)
         .graceful(async {
-            let _ = tokio::signal::ctrl_c().await;
+            stop_signal().await;
             tracing::info!("shutting down");
         })
         .run()
         .await;
     Ok(())
+}
+
+/// Ctrl-C, or being told to stop by whatever runs the server (SIGTERM).
+async fn stop_signal() {
+    use tokio::signal::{
+        ctrl_c,
+        unix::{SignalKind, signal},
+    };
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        Err(_) => {
+            let _ = ctrl_c().await;
+        }
+    }
 }
 
 /// Where to serve the client from: `STATIC_DIR` if set, else the embedded copy (`bundle`

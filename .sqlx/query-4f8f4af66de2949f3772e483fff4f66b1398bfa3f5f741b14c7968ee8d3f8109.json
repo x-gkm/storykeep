@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE memory_boxes SET seal_opened_at = now(), updated_at = now()\n           WHERE id = $1 AND sealed_until <= now() AND seal_opened_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4f8f4af66de2949f3772e483fff4f66b1398bfa3f5f741b14c7968ee8d3f8109"
+}

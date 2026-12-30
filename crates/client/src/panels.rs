@@ -30,12 +30,11 @@ use bevy_egui::picking::{PickableEguiContext, handle_out_system, handle_over_sys
 use bevy_egui::{EguiContext, EguiSchedule, egui};
 
 use crate::camera::OrbitCamera;
-use crate::ui::palette;
+use crate::lang::t;
+use crate::ui::{muted, palette};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PanelKind {
-    /// Log in / create an account.
-    Auth,
     /// The opened box: adding things, the selected item, customizing, sharing.
     Box,
     /// The item picked up in the open box (beside the box, opposite its card).
@@ -47,8 +46,7 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    const ALL: [PanelKind; 5] = [
-        PanelKind::Auth,
+    const ALL: [PanelKind; 4] = [
         PanelKind::Box,
         PanelKind::Item,
         PanelKind::People,
@@ -58,23 +56,19 @@ impl PanelKind {
     /// Room for the card (and its shadow) in egui points.
     fn size(self) -> Vec2 {
         match self {
-            // Room for the register form, the taller of the two.
-            PanelKind::Auth => Vec2::new(460.0, 760.0),
             // Only its Customize tab scrolls.
-            PanelKind::Box => Vec2::new(440.0, 700.0),
-            PanelKind::Item => Vec2::new(380.0, 560.0),
+            PanelKind::Box => Vec2::new(440.0, 760.0),
+            PanelKind::Item => Vec2::new(380.0, 720.0),
             // Room for the lists of people to grow to `people::LISTS_MAX_HEIGHT`.
             PanelKind::People => Vec2::new(360.0, 720.0),
             PanelKind::Welcome => Vec2::new(400.0, 320.0),
         }
     }
 
-    /// Whether the card is drawn over the scene instead of in it: the login card (the
-    /// view can be turned and tilted freely around the open tin, whose lid would
-    /// otherwise cut through it) and the friends card (pinned to the screen, so boxes
-    /// you zoom in on would come in front of it).
+    /// Whether the card is drawn over the scene instead of in it: the friends card (pinned
+    /// to the screen, so boxes you zoom in on would come in front of it).
     fn on_top(self) -> bool {
-        matches!(self, PanelKind::Auth | PanelKind::People)
+        self == PanelKind::People
     }
 
     /// The whole drawing surface: the card plus room below it for popups (the colour
@@ -97,8 +91,16 @@ pub struct PanelPass(pub PanelKind);
 /// the screen-UI camera (`camera::spawn_camera`).
 pub const ON_TOP_LAYER: usize = 1;
 
-/// Texture pixels per egui point (crisp text when you zoom in).
+/// Most texture pixels per egui point: what the textures have room for.
 const ZOOM: f32 = 2.0;
+
+/// How finely to draw a card that takes `screen` physical pixels per point on screen: as
+/// finely as it is seen. Drawn finer and shrunk, thin strokes of letters would drop out.
+fn density_for(screen: f32, now: f32) -> f32 {
+    let wanted = ((screen * 8.0).round() / 8.0).clamp(0.75, ZOOM);
+    // Not back and forth while something moves a little.
+    if (screen - now).abs() < 0.1 { now } else { wanted }
+}
 /// egui points per world unit at `scale == 1`.
 const POINTS_PER_UNIT: f32 = 330.0;
 /// Room for the card's drop shadow around it, in points.
@@ -137,6 +139,8 @@ struct Drawn {
     rect: egui::Rect,
     /// The card alone (with its shadow).
     card: egui::Rect,
+    /// Texture pixels per point it was drawn at.
+    density: f32,
     /// Middle of the card's top edge (the quad hangs from here, popups or not).
     anchor: egui::Pos2,
 }
@@ -150,9 +154,14 @@ pub struct Panels {
     /// Panels whose widgets have the pointer: it is over a button, field, slider, …
     /// or dragging one. Elsewhere on a card the pointer works the camera.
     captures: HashMap<PanelKind, bool>,
-    /// Wheel scrolling no scroll area on a card used (egui points), for zooming.
-    leftover_scroll: f32,
+    /// Texture pixels per egui point each card is drawn at ([`density_for`]).
+    density: HashMap<PanelKind, f32>,
+    /// How much each card was enlarged by hand (1 = as it comes).
+    zoom: HashMap<PanelKind, f32>,
 }
+
+/// How far a card can be zoomed out and in.
+const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.7..=2.4;
 
 impl Panels {
     pub fn show(&mut self, kind: PanelKind, placement: PanelPlacement) {
@@ -163,8 +172,9 @@ impl Panels {
     /// `scale == 1` around the middle of its top edge (x right, y up).
     pub fn card_extent(&self, kind: PanelKind) -> Option<Rect> {
         let d = self.drawn.get(&kind)?;
-        let x = |p: f32| (p - d.anchor.x) / POINTS_PER_UNIT;
-        let y = |p: f32| (d.anchor.y - p) / POINTS_PER_UNIT;
+        let zoom = self.zoom(kind);
+        let x = |p: f32| (p - d.anchor.x) / POINTS_PER_UNIT * zoom;
+        let y = |p: f32| (d.anchor.y - p) / POINTS_PER_UNIT * zoom;
         Some(Rect::new(
             x(d.card.left()),
             y(d.card.bottom()),
@@ -186,9 +196,18 @@ impl Panels {
         self.captures.get(&kind).copied().unwrap_or(false)
     }
 
-    /// Wheel scrolling over the cards that nothing on them used, since the last call.
-    pub fn take_leftover_scroll(&mut self) -> f32 {
-        std::mem::take(&mut self.leftover_scroll)
+    fn density(&self, kind: PanelKind) -> f32 {
+        self.density.get(&kind).copied().unwrap_or(ZOOM)
+    }
+
+    pub fn zoom(&self, kind: PanelKind) -> f32 {
+        self.zoom.get(&kind).copied().unwrap_or(1.0)
+    }
+
+    /// Enlarges the card of `kind` (`factor` > 1) or shrinks it.
+    pub fn zoom_by(&mut self, kind: PanelKind, factor: f32) {
+        let zoom = (self.zoom(kind) * factor).clamp(*ZOOM_RANGE.start(), *ZOOM_RANGE.end());
+        self.zoom.insert(kind, zoom);
     }
 }
 
@@ -234,8 +253,9 @@ fn spawn_panels(
             height: px.y,
             depth_or_array_layers: 1,
         };
+        // Only ever on the graphics card: no copy of all those zeros here.
         let mut image = Image {
-            data: Some(vec![0; (px.x * px.y * 4) as usize]),
+            data: None,
             ..default()
         };
         image.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT;
@@ -318,12 +338,13 @@ fn quad(rect: egui::Rect, anchor: egui::Pos2, surface: Vec2) -> Mesh {
 }
 
 fn update_panels(
-    panels: Res<Panels>,
-    camera: Single<&Transform, (With<OrbitCamera>, Without<PanelQuad>)>,
+    mut panels: ResMut<Panels>,
+    camera: Single<(&Transform, &Camera), (With<OrbitCamera>, Without<PanelQuad>)>,
     mut quads: Query<(&mut PanelQuad, &mut Mesh3d, &mut Transform, &mut Visibility)>,
-    mut cameras: Query<&mut Camera, With<PanelContext>>,
+    mut cameras: Query<&mut Camera, (With<PanelContext>, Without<OrbitCamera>)>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
+    let (camera, view) = *camera;
     for (mut q, mut mesh3d, mut transform, mut visibility) in &mut quads {
         let placement = panels.placement.get(&q.kind).copied();
         let drawn = panels.drawn.get(&q.kind).copied();
@@ -344,14 +365,29 @@ fn update_panels(
         }
         if q.shown != Some(drawn) {
             // A new mesh (not an edit in place) so picking bounds are recomputed too.
-            mesh3d.0 = meshes.add(quad(drawn.rect, drawn.anchor, q.kind.surface()));
+            mesh3d.0 = meshes.add(quad(
+                drawn.rect,
+                drawn.anchor,
+                q.kind.surface() * ZOOM / drawn.density,
+            ));
             q.shown = Some(drawn);
         }
         let mut target = Transform {
             translation: placement.position,
             rotation: camera.rotation * Quat::from_rotation_y(placement.turn),
-            scale: Vec3::splat(placement.scale),
+            scale: Vec3::splat(placement.scale * panels.zoom(q.kind)),
         };
+        let narrow = is_narrow(view);
+        if narrow && let Some(k) = fit_narrow(&mut target, &drawn, q.kind, camera, view) {
+            target.scale *= k * panels.zoom(q.kind);
+        }
+        if narrow || panels.zoom(q.kind) != 1.0 {
+            let fitted = keep_in_view(&mut target, &drawn, camera, view);
+            // (Not below its own size: then it is the screen that is small.)
+            if fitted < 1.0 && panels.zoom(q.kind) > 1.0 {
+                panels.zoom_by(q.kind, fitted);
+            }
+        }
         // Cards are in the scene now: keep them standing above the tabletop, however
         // low the view is tilted. Not the friends card: it is pinned in front of the
         // camera and drawn over the scene (the table can't hide it), and lifting it
@@ -375,7 +411,132 @@ fn update_panels(
         if *transform != target {
             *transform = target;
         }
+        // Physical pixels a point of the card takes up on screen, at its middle.
+        let gt = GlobalTransform::from(*camera);
+        let at = |x: f32| {
+            let p = target.transform_point(Vec3::new(x / POINTS_PER_UNIT, 0.0, 0.0));
+            view.world_to_viewport(&gt, p).ok()
+        };
+        if let (Some(a), Some(b)) = (at(-50.0), at(50.0)) {
+            let ratio = view.target_scaling_factor().unwrap_or(1.0);
+            let seen = a.distance(b) / 100.0 * ratio;
+            let now = panels.density(q.kind);
+            let wanted = density_for(seen, now);
+            if wanted != now {
+                panels.density.insert(q.kind, wanted);
+            }
+        }
     }
+}
+
+/// Upright phones: no room beside the box, so the cards go below it.
+pub fn is_narrow(camera: &Camera) -> bool {
+    camera
+        .logical_viewport_size()
+        .is_some_and(|s| s.x < 640.0 && s.y > s.x)
+}
+
+/// Puts a card on the lower part of a narrow screen, facing it. Returns the scale that
+/// makes it as wide as the screen, or as tall as that part.
+fn fit_narrow(
+    card: &mut Transform,
+    drawn: &Drawn,
+    kind: PanelKind,
+    eye: &Transform,
+    camera: &Camera,
+) -> Option<f32> {
+    /// Distance in front of the eye: nearer than the box.
+    const DEPTH: f32 = 0.9;
+    let size = camera.logical_viewport_size()?;
+    let gt = GlobalTransform::from(*eye);
+    let middle = eye.translation + *eye.forward() * DEPTH;
+    let here = camera.world_to_viewport(&gt, middle).ok()?;
+    let per_unit = camera
+        .world_to_viewport(&gt, middle + *eye.right())
+        .ok()?
+        .x
+        - here.x;
+    let units = |points: f32| points / POINTS_PER_UNIT * per_unit;
+    let (w, h) = (units(drawn.card.width()), units(drawn.card.height()));
+    let room = if kind == PanelKind::People { 0.75 } else { 0.54 };
+    let k = ((size.x - 12.0) / w).min(size.y * room / h);
+    // Its top edge hangs from the middle of where it goes.
+    let top = size.y - 6.0 - h * k;
+    card.translation = middle + *eye.up() * ((here.y - top) / per_unit);
+    card.rotation = eye.rotation;
+    card.scale = Vec3::ONE;
+    Some(k)
+}
+
+/// Moves an enlarged card so that all of it is on screen (shrunk to fit if it must be:
+/// returns by how much), then towards the eye until it is clear of the box and the table. That doesn't change
+/// how it looks.
+fn keep_in_view(
+    card: &mut Transform,
+    drawn: &Drawn,
+    eye: &Transform,
+    camera: &Camera,
+) -> f32 {
+    const MARGIN: f32 = 8.0;
+    let mut fitted = 1.0;
+    let r = drawn.card;
+    let corners = [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()].map(|p| {
+        Vec3::new(
+            (p.x - drawn.anchor.x) / POINTS_PER_UNIT,
+            (drawn.anchor.y - p.y) / POINTS_PER_UNIT,
+            0.0,
+        )
+    });
+    let gt = GlobalTransform::from(*eye);
+    let Some(size) = camera.logical_viewport_size() else {
+        return fitted;
+    };
+    // Its perspective changes a little as it moves: a few times is close enough.
+    for _ in 0..4 {
+        let mut on = Rect::EMPTY;
+        for c in corners {
+            let Ok(p) = camera.world_to_viewport(&gt, card.transform_point(c)) else {
+                return fitted;
+            };
+            on = on.union_point(p);
+        }
+        let fit = ((size - 2.0 * MARGIN) / on.size()).min_element();
+        if fit < 0.999 {
+            card.scale *= fit;
+            fitted *= fit;
+            continue;
+        }
+        let shift = |min: f32, max: f32, size: f32| {
+            let past_end = (max - (size - MARGIN)).max(0.0);
+            (min - MARGIN - past_end).min(0.0).abs() - past_end
+        };
+        let by = Vec2::new(
+            shift(on.min.x, on.max.x, size.x),
+            shift(on.min.y, on.max.y, size.y),
+        );
+        let (Ok(a), Ok(b)) = (
+            camera.world_to_viewport(&gt, card.translation),
+            camera.world_to_viewport(&gt, card.translation + *eye.right()),
+        ) else {
+            return fitted;
+        };
+        let per_unit = (b.x - a.x).abs().max(1.0);
+        card.translation += (*eye.right() * by.x - *eye.up() * by.y) / per_unit;
+    }
+    let lowest = corners
+        .map(|c| card.transform_point(c).y)
+        .into_iter()
+        .fold(f32::MAX, f32::min);
+    const CLEARANCE: f32 = 0.04;
+    let high = eye.translation.y;
+    // In front of the box, too, which it may well cover now.
+    let mut k = 0.6_f32;
+    if lowest < CLEARANCE && high > CLEARANCE + 0.05 {
+        k = k.min((high - CLEARANCE) / (high - lowest));
+    }
+    card.translation = eye.translation + (card.translation - eye.translation) * k;
+    card.scale *= k;
+    fitted
 }
 
 /// Like bevy_egui's world-space pointer handler, but in egui points (the panels render
@@ -387,6 +548,7 @@ fn on_panel_move(
     quads: Query<&PickableEguiContext>,
     mut pointers: Query<&mut EguiContextPointerPosition>,
     panel_quads: Query<&PanelQuad>,
+    panels: Res<Panels>,
 ) {
     let Ok((camera, camera_tf)) = cameras.get(event.hit.camera) else {
         return;
@@ -407,7 +569,7 @@ fn on_panel_move(
     else {
         return;
     };
-    let surface = q.kind.surface();
+    let surface = q.kind.surface() * ZOOM / panels.density(q.kind);
     if let Ok(mut pointer) = pointers.get_mut(context) {
         pointer.position = egui::pos2(uv.x * surface.x, uv.y * surface.y);
     }
@@ -425,8 +587,9 @@ pub fn card(
     kind: PanelKind,
     add: impl FnOnce(&mut egui::Ui),
 ) {
-    if ctx.zoom_factor() != ZOOM {
-        ctx.set_zoom_factor(ZOOM);
+    let density = panels.density(kind);
+    if ctx.zoom_factor() != density {
+        ctx.set_zoom_factor(density);
     }
     let width = card_width(kind);
     let area_id = egui::Id::new(("card", kind as u8));
@@ -452,6 +615,9 @@ pub fn card(
                     // Cards never scroll as a whole: they grow to fit, and only a long
                     // part of one scrolls, in a [`scroll_area`].
                     add(ui);
+                    if kind != PanelKind::Welcome {
+                        zoom_ui(ui, panels, kind);
+                    }
                 });
         })
         .response
@@ -467,7 +633,8 @@ pub fn card(
             .filter_map(|l| m.area_rect(l.id))
             .fold(egui::Rect::NOTHING, |all, r| all.union(r.expand(4.0)))
     });
-    let surface = kind.surface();
+    // Drawn less finely there is more room than needed.
+    let surface = kind.surface() * ZOOM / ctx.pixels_per_point();
     let surface = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(surface.x, surface.y));
     panels.drawn.insert(
         kind,
@@ -475,15 +642,49 @@ pub fn card(
             rect: card.union(popups).intersect(surface),
             card,
             anchor: egui::pos2(card.center().x, card.top()),
+            density: ctx.pixels_per_point(),
         },
     );
     panels.captures.insert(kind, pointer_on_widget(ctx));
-    // A [`scroll_area`] under the pointer keeps the wheel; elsewhere the wheel passes on
-    // to the camera.
+    // A [`scroll_area`] under the pointer keeps the wheel; elsewhere it zooms the card.
     let over_scroll_area = ctx.data_mut(|d| d.remove_temp::<bool>(wheel_kept_id()));
     if over_scroll_area != Some(true) {
-        panels.leftover_scroll += ctx.input(|i| i.smooth_scroll_delta.y);
+        let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+        if scroll != 0.0 {
+            panels.zoom_by(kind, (scroll * 0.0011).clamp(-0.15, 0.15).exp());
+        }
     }
+}
+
+/// Making the card bigger or smaller, for whoever doesn't try the wheel.
+fn zoom_ui(ui: &mut egui::Ui, panels: &mut Panels, kind: PanelKind) {
+    let row = egui::vec2(ui.available_width(), 18.0);
+    ui.allocate_ui_with_layout(
+        row,
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let mut button = |text: &str, tip: &'static str| {
+                ui.add(egui::Button::new(muted(text)).frame(false).small())
+                    .on_hover_text(t(tip))
+                    .clicked()
+            };
+            if button("+", "Bigger") {
+                panels.zoom_by(kind, 1.2);
+            }
+            let percent = format!("{:.0}%", panels.zoom(kind) * 100.0);
+            if button(&percent, "Back to its own size") {
+                panels.zoom.remove(&kind);
+            }
+            if button("\u{2212}", "Smaller") {
+                panels.zoom_by(kind, 1.0 / 1.2);
+            }
+        },
+    );
+}
+
+/// Something under the pointer uses the wheel itself this frame: the card doesn't zoom.
+pub fn keep_wheel(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(wheel_kept_id(), true));
 }
 
 fn wheel_kept_id() -> egui::Id {
@@ -505,7 +706,7 @@ pub fn scroll_area(
         .show(ui, add);
     let scrolls = out.content_size.y > out.inner_rect.height() + 0.5;
     if scrolls && ui.rect_contains_pointer(out.inner_rect) {
-        ui.ctx().data_mut(|d| d.insert_temp(wheel_kept_id(), true));
+        keep_wheel(ui.ctx());
     }
 }
 

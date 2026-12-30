@@ -10,20 +10,22 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContext, egui};
 use storykeep_shared::{
     Appearance, BoxPlacement, BoxRole, BoxStyle, CreateBoxRequest, MemoryBox, Rgba, ServerEvent,
-    limits,
+    UpdateBoxRequest, limits,
 };
 use uuid::Uuid;
 
-use crate::api::{self, Api, ApiReply};
-use crate::boxes::{BoxEntities, BoxLayout, approach, box_view, dims_of};
+use crate::api::{Api, ApiReply};
+use crate::boxes::{BoxEntities, BoxLayout, Renaming, approach, box_view, dims_of};
+use crate::capsule::{self, CapsuleTab};
 use crate::camera::{OrbitCamera, apply_camera};
 use crate::items::{self, ItemsUi};
+use crate::lang::{t, tf};
 use crate::panels::{
     self, PanelContext, PanelKind, PanelPass, PanelPlacement, Panels, card, panel_ctx,
 };
 use crate::people::{self, SharingUi};
 use crate::state::{AppState, OpenBox, Room, Selection, Session, Toasts};
-use crate::ui::{muted, palette, primary_button, small_caps, title};
+use crate::ui::{muted, palette, primary_button, rename_title, small_caps, title};
 
 /// Wait this long after the last edit before sending a `PATCH`.
 const SAVE_DEBOUNCE_SECS: f64 = 0.6;
@@ -33,13 +35,35 @@ const SAVE_DEBOUNCE_SECS: f64 = 0.6;
 #[derive(Resource, Default)]
 pub struct PendingSaves {
     dirty: HashMap<Uuid, f64>,
+    /// What I changed and the server hasn't confirmed: only that is sent, so somebody
+    /// else editing the same box keeps their changes.
+    changed: HashMap<Uuid, Changed>,
+    /// Boxes that could not be saved so far, and how long to wait before the next try.
+    failed: HashMap<Uuid, f64>,
     seq: u64,
     latest_sent: HashMap<Uuid, u64>,
 }
 
+/// Which parts of a box were edited.
+#[derive(Default, Clone, Copy)]
+struct Changed {
+    name: bool,
+    style: bool,
+    appearance: bool,
+}
+
 impl PendingSaves {
-    pub fn mark(&mut self, id: Uuid, now: f64) {
-        self.dirty.insert(id, now);
+    pub fn mark(&mut self, old: &MemoryBox, new: &MemoryBox, now: f64) {
+        self.dirty.insert(new.id, now);
+        let c = self.changed.entry(new.id).or_default();
+        c.name |= old.name != new.name;
+        c.style |= old.style != new.style;
+        c.appearance |= old.appearance != new.appearance;
+    }
+
+    /// The last try to save it failed; there will be another.
+    fn is_failing(&self, id: Uuid) -> bool {
+        self.failed.contains_key(&id)
     }
 
     pub fn is_saving(&self, id: Uuid) -> bool {
@@ -53,12 +77,15 @@ enum Tab {
     Add,
     Customize,
     Sharing,
+    Capsule,
 }
 
 #[derive(Resource)]
 struct EditorUi {
     tab: Tab,
     confirm_delete: Option<Uuid>,
+    /// Asked the server to delete (or take off my table) this box.
+    deleting: Option<Uuid>,
 }
 
 impl Default for EditorUi {
@@ -66,6 +93,7 @@ impl Default for EditorUi {
         Self {
             tab: Tab::Add,
             confirm_delete: None,
+            deleting: None,
         }
     }
 }
@@ -76,6 +104,7 @@ impl Plugin for EditorPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PendingSaves>()
             .init_resource::<EditorUi>()
+            .init_resource::<CapsuleTab>()
             .add_systems(OnEnter(AppState::Login), |mut p: ResMut<PendingSaves>| {
                 *p = PendingSaves::default();
             })
@@ -126,7 +155,8 @@ fn flush_saves(time: Res<Time>, mut pending: ResMut<PendingSaves>, room: Res<Roo
         .collect();
     for id in due {
         pending.dirty.remove(&id);
-        let Some(b) = room.get(id).filter(|b| b.role == BoxRole::Owner) else {
+        let Some(b) = room.get(id).filter(|b| b.role.can_edit()) else {
+            pending.changed.remove(&id);
             continue;
         };
         // Invalid drafts (e.g. empty name) simply wait for the next valid edit.
@@ -136,7 +166,16 @@ fn flush_saves(time: Res<Time>, mut pending: ResMut<PendingSaves>, room: Res<Roo
         pending.seq += 1;
         let seq = pending.seq;
         pending.latest_sent.insert(id, seq);
-        api.update_box(id, seq, &api::box_update(b));
+        let c = pending.changed.get(&id).copied().unwrap_or_default();
+        api.update_box(
+            id,
+            seq,
+            &UpdateBoxRequest {
+                name: c.name.then(|| b.name.trim().to_owned()),
+                style: c.style.then_some(b.style),
+                appearance: c.appearance.then(|| b.appearance.clone()),
+            },
+        );
     }
 }
 
@@ -145,8 +184,14 @@ fn handle_save_replies(
     mut pending: ResMut<PendingSaves>,
     mut room: ResMut<Room>,
     mut toasts: ResMut<Toasts>,
+    mut editor: ResMut<EditorUi>,
+    time: Res<Time>,
+    api: Res<Api>,
 ) {
     for reply in replies.read() {
+        if matches!(reply, ApiReply::BoxDeleted { .. } | ApiReply::BoxLeft { .. }) {
+            editor.deleting = None;
+        }
         let ApiReply::BoxSaved { id, seq, result } = reply else {
             continue;
         };
@@ -156,11 +201,13 @@ fn handle_save_replies(
         }
         match result {
             Ok(saved) => {
+                pending.failed.remove(id);
                 // Only adopt the server copy if nothing was edited since.
-                if is_latest
-                    && !pending.dirty.contains_key(id)
-                    && let Some(b) = room.get_mut(*id)
-                {
+                if is_latest && !pending.dirty.contains_key(id) {
+                    pending.changed.remove(id);
+                    let Some(b) = room.get_mut(*id) else {
+                        continue;
+                    };
                     // Where it stands and what lies on its lid are saved separately (and
                     // may be mid-drag).
                     let placement = b.placement;
@@ -170,13 +217,32 @@ fn handle_save_replies(
                     b.on_lid = on_lid;
                 }
             }
-            Err(e) => toasts.error(format!("Could not save the box: {e}")),
+            Err(e) => {
+                // The network or the server for a moment: try again, the card says so.
+                if e.status == 0 || e.status >= 500 {
+                    let wait = pending.failed.get(id).map_or(2.0, |w| (w * 2.0).min(30.0));
+                    pending.failed.insert(*id, wait);
+                    pending
+                        .dirty
+                        .entry(*id)
+                        .or_insert(time.elapsed_secs_f64() + wait - SAVE_DEBOUNCE_SECS);
+                    continue;
+                }
+                pending.failed.remove(id);
+                toasts.error(tf("Could not save the box: {}", &[e]));
+                // Not allowed any more, or gone: show what is really there.
+                if matches!(e.status, 403 | 404) {
+                    pending.dirty.remove(id);
+                    pending.changed.remove(id);
+                    api.load_boxes();
+                }
+            }
         }
     }
 }
 
-/// A box renamed or restyled by its owner (me, in another tab; see `live`). An edit of
-/// mine not saved yet wins: it is about to overwrite this one anyway.
+/// A box renamed or restyled by its owner or an editor (or me, in another tab; see
+/// `live`). What I changed myself and isn't saved yet stays as I have it.
 fn apply_live_box_updates(
     mut replies: MessageReader<ApiReply>,
     pending: Res<PendingSaves>,
@@ -184,12 +250,18 @@ fn apply_live_box_updates(
 ) {
     for reply in replies.read() {
         if let ApiReply::Live(ServerEvent::BoxUpdated { memory_box: new }) = reply
-            && !pending.is_saving(new.id)
             && let Some(b) = room.get_mut(new.id)
         {
-            b.name.clone_from(&new.name);
-            b.style = new.style;
-            b.appearance.clone_from(&new.appearance);
+            let mine = pending.changed.get(&new.id).copied().unwrap_or_default();
+            if !mine.name {
+                b.name.clone_from(&new.name);
+            }
+            if !mine.style {
+                b.style = new.style;
+            }
+            if !mine.appearance {
+                b.appearance.clone_from(&new.appearance);
+            }
             b.updated_at = new.updated_at;
         }
     }
@@ -211,7 +283,7 @@ pub fn new_box_request(room: &Room) -> CreateBoxRequest {
         .filter(|b| b.role == BoxRole::Owner)
         .count();
     CreateBoxRequest {
-        name: format!("Memory box {}", n + 1),
+        name: tf("Memory box {}", &[&(n + 1)]),
         style: BoxStyle::ALL[n % BoxStyle::ALL.len()],
         appearance: Appearance {
             base_color: TINTS[n % TINTS.len()],
@@ -234,11 +306,14 @@ fn place_box_card(
     room: Res<Room>,
     layout: Res<BoxLayout>,
     beside: CardsBeside,
+    focus: Res<crate::contents::ItemFocus>,
     mut slide: Local<f32>,
     mut panels: ResMut<Panels>,
 ) {
     let placed = selection
         .selected
+        // On a phone there is room for one card: that of the item in hand comes first.
+        .filter(|_| focus.selected.is_none() || !panels::is_narrow(beside.camera.0))
         .and_then(|id| Some((room.get(id)?, layout.position(id)?)));
     match placed {
         Some((b, at)) => {
@@ -331,8 +406,8 @@ impl CardsBeside<'_, '_> {
     }
 
     /// How far (world units along the screen's x) the card at `placement` has to move
-    /// out towards `side` so it doesn't cover box `box_id` on screen: the whole box,
-    /// its open lid and the notes and photos in and on it.
+    /// out towards `side` so it doesn't cover box `box_id` on screen (the whole box, its
+    /// open lid and the notes and photos in and on it), as far as the screen has room.
     fn clearance(
         &self,
         placement: &PanelPlacement,
@@ -385,10 +460,15 @@ impl CardsBeside<'_, '_> {
         if boxed.intersect(card).is_empty() {
             return Some(0.0);
         }
+        // Not off the screen, though: close up, a card would be cut off or gone. It covers
+        // the edge of the box instead.
+        let width = camera.logical_viewport_size()?.x;
         let dx = if side > 0.0 {
-            boxed.max.x - card.min.x
+            let room = (width - GAP - card.max.x).max(0.0);
+            (boxed.max.x - card.min.x).min(room)
         } else {
-            boxed.min.x - card.max.x
+            let room = (card.min.x - GAP).max(0.0);
+            (boxed.min.x - card.max.x).max(-room)
         };
         let anchor = screen(placement.position)?;
         let per_unit = screen(placement.position + *eye.right())?.x - anchor.x;
@@ -429,6 +509,9 @@ fn box_card(
     mut sharing_ui: SharingUi,
     api: Res<Api>,
     session: Res<Session>,
+    presence: Res<crate::presence::Presence>,
+    mut capsule_tab: ResMut<CapsuleTab>,
+    mut renaming: ResMut<Renaming>,
     time: Res<Time>,
 ) {
     if !panels.is_shown(PanelKind::Box) {
@@ -444,7 +527,12 @@ fn box_card(
         return;
     };
     let is_owner = original.role == BoxRole::Owner;
-    if !is_owner && editor.tab != Tab::Add {
+    let allowed = match editor.tab {
+        Tab::Add => true,
+        Tab::Customize => original.role.can_edit(),
+        Tab::Sharing | Tab::Capsule => is_owner,
+    };
+    if !allowed {
         editor.tab = Tab::Add;
     }
     let mut draft = original.clone();
@@ -453,11 +541,21 @@ fn box_card(
 
     card(&ctx, &mut panels, PanelKind::Box, |ui| {
         ui.horizontal(|ui| {
-            title(ui, &original.name);
+            if renaming.is(id) {
+                if let Some(name) = renaming.field(ui, 24.0) {
+                    draft.name = name;
+                }
+            } else if original.role.can_edit() {
+                if rename_title(ui, &original.name, 27.0, palette::INK, 300.0) {
+                    renaming.start(id, &original.name);
+                }
+            } else {
+                title(ui, &original.name);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if ui
                     .add(egui::Button::new("\u{00d7}").frame(false))
-                    .on_hover_text("Close the box")
+                    .on_hover_text(t("Close the box"))
                     .clicked()
                 {
                     close = true;
@@ -465,23 +563,40 @@ fn box_card(
             });
         });
         let subtitle = if is_owner {
-            "Your memory box".to_owned()
+            t("Your memory box").to_owned()
         } else {
-            format!("Shared by {}", original.owner.display_name)
+            tf(
+                "Shared by {} \u{00b7} {}",
+                &[&original.owner.display_name, &t(original.role.label())],
+            )
         };
         ui.horizontal(|ui| {
             small_caps(ui, &subtitle);
-            if pending.is_saving(id) {
-                ui.label(muted("saving\u{2026}").small());
+            if pending.is_failing(id) {
+                ui.label(
+                    egui::RichText::new(t("not saved yet, trying again\u{2026}"))
+                        .small()
+                        .color(palette::ERROR),
+                );
+            } else if pending.is_saving(id) {
+                ui.label(muted(t("saving\u{2026}")).small());
             }
         });
+        if let Some(here) = presence.line(id, &session) {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot.center(), 4.0, egui::Color32::from_rgb(92, 138, 72));
+                ui.label(egui::RichText::new(here).small());
+            });
+        }
         // Where it stands on my table (anyone with the box arranges their own table).
         ui.horizontal(|ui| {
-            ui.label(muted("Drag the box to move it \u{00b7} turn it by the brass knob").small());
+            ui.label(muted(t("Drag the box to move it \u{00b7} turn it by the brass knob")).small());
             if original.placement.is_some()
                 && ui
-                    .small_button("Back in line")
-                    .on_hover_text("Let the box find its own spot on the table")
+                    .small_button(t("To the middle"))
+                    .on_hover_text(t("Put the box in the middle of the table"))
                     .clicked()
             {
                 place = Some(None);
@@ -489,17 +604,28 @@ fn box_card(
         });
         ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
-            let e = &mut *editor;
-            ui.selectable_value(&mut e.tab, Tab::Add, "Add");
-            if is_owner {
-                ui.selectable_value(&mut e.tab, Tab::Customize, "Customize");
-                ui.selectable_value(&mut e.tab, Tab::Sharing, "Share");
-            }
-        });
+        if original.role.can_edit() {
+            ui.horizontal(|ui| {
+                let e = &mut *editor;
+                ui.selectable_value(&mut e.tab, Tab::Add, t("Add"));
+                ui.selectable_value(&mut e.tab, Tab::Customize, t("Customize"));
+                if is_owner {
+                    ui.selectable_value(&mut e.tab, Tab::Sharing, t("Share"));
+                    if !original.is_sealed() {
+                        ui.selectable_value(&mut e.tab, Tab::Capsule, t("Capsule"));
+                    }
+                }
+            });
+        }
         ui.separator();
         // Only the long Customize tab scrolls; the rest of the card always fits.
         match editor.tab {
+            Tab::Add | Tab::Capsule if original.is_sealed() => {
+                if let Some(seal) = &original.seal {
+                    capsule::sealed_box_ui(ui, &original, seal, &api);
+                }
+            }
+            Tab::Capsule => capsule::tab_ui(ui, &original, &mut capsule_tab, &api),
             Tab::Add => items::add_ui(ui, &original, &open, &mut items_ui),
             Tab::Customize => panels::scroll_area(ui, "customize", 340.0, |ui| {
                 customize_ui(ui, &mut draft, &mut editor, &api)
@@ -516,7 +642,7 @@ fn box_card(
     // Live preview: the 3D box follows the draft immediately; saving is debounced
     // (and waits for a valid state, see `flush_saves`).
     if draft != original {
-        pending.mark(id, time.elapsed_secs_f64());
+        pending.mark(&original, &draft, time.elapsed_secs_f64());
         if let Some(b) = room.get_mut(id) {
             *b = draft;
         }
@@ -525,6 +651,7 @@ fn box_card(
         && let Some(b) = room.get_mut(id)
     {
         b.placement = placement;
+        *room.placing.entry(id).or_default() += 1;
         api.place_box(id, placement.as_ref());
     }
     if close {
@@ -605,29 +732,29 @@ const PRESETS: [Preset; 5] = [
 
 /// Edits `b` in place; ranges mirror `Appearance::validate` exactly.
 fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api: &Api) {
-    section(ui, "Name");
+    section(ui, t("Name"));
     ui.add(
         egui::TextEdit::singleline(&mut b.name)
             .char_limit(limits::BOX_NAME_MAX)
             .desired_width(f32::INFINITY),
     );
     if b.name.trim().is_empty() {
-        ui.colored_label(palette::ERROR, "Give the box a name to save it");
+        ui.colored_label(palette::ERROR, t("Give the box a name to save it"));
     }
 
-    section(ui, "Style");
+    section(ui, t("Style"));
     ui.horizontal_wrapped(|ui| {
         for style in BoxStyle::ALL {
-            ui.selectable_value(&mut b.style, style, style.label());
+            ui.selectable_value(&mut b.style, style, t(style.label()));
         }
     });
 
     let a = &mut b.appearance;
-    section(ui, "Color & finish");
-    color_row(ui, "Base color", &mut a.base_color);
+    section(ui, t("Color & finish"));
+    color_row(ui, t("Base color"), &mut a.base_color);
     ui.horizontal_wrapped(|ui| {
         for p in &PRESETS {
-            if ui.small_button(p.name).clicked() {
+            if ui.small_button(t(p.name)).clicked() {
                 a.metallic = p.metallic;
                 a.roughness = p.roughness;
                 a.reflectance = p.reflectance;
@@ -635,39 +762,48 @@ fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api
             }
         }
     });
-    slider(ui, &mut a.metallic, 0.0..=1.0, "metallic");
-    slider(ui, &mut a.roughness, 0.089..=1.0, "roughness");
-    slider(ui, &mut a.reflectance, 0.0..=1.0, "reflectance");
-    slider(ui, &mut a.clearcoat, 0.0..=1.0, "clearcoat");
+    slider(ui, &mut a.metallic, 0.0..=1.0, t("metallic"));
+    slider(ui, &mut a.roughness, 0.089..=1.0, t("roughness"));
+    slider(ui, &mut a.reflectance, 0.0..=1.0, t("reflectance"));
+    slider(ui, &mut a.clearcoat, 0.0..=1.0, t("clearcoat"));
 
-    section(ui, "Glow");
-    color_row(ui, "Glow color", &mut a.emissive);
+    section(ui, t("Glow"));
+    color_row(ui, t("Glow color"), &mut a.emissive);
     ui.add(
         egui::Slider::new(&mut a.emissive_strength, 0.0..=50.0)
             .logarithmic(true)
             .smallest_positive(0.1)
-            .text("strength"),
+            .text(t("strength")),
     );
 
+    if b.role != BoxRole::Owner {
+        return;
+    }
     ui.add_space(14.0);
     ui.separator();
     let id = b.id;
     if editor.confirm_delete == Some(id) {
-        ui.label(format!(
-            "Delete \u{201c}{}\u{201d} and everything inside it for good?",
-            b.name
+        ui.label(tf(
+            "Delete \u{201c}{}\u{201d} and everything inside it? You can put it back for {} days.",
+            &[&b.name, &limits::TRASH_DAYS],
         ));
         ui.horizontal(|ui| {
-            if ui.add(primary_button("Delete")).clicked() {
+            if ui.add(primary_button(t("Delete"))).clicked() {
                 api.delete_box(id);
+                editor.deleting = Some(id);
                 editor.confirm_delete = None;
             }
-            if ui.button("Keep it").clicked() {
+            if ui.button(t("Keep it")).clicked() {
                 editor.confirm_delete = None;
             }
         });
     } else if ui
-        .button(egui::RichText::new("Delete this box\u{2026}").color(palette::ERROR))
+        .add_enabled(
+            editor.deleting != Some(id),
+            egui::Button::new(
+                egui::RichText::new(t("Delete this box\u{2026}")).color(palette::ERROR),
+            ),
+        )
         .clicked()
     {
         editor.confirm_delete = Some(id);
@@ -678,21 +814,22 @@ fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api
 fn leave_ui(ui: &mut egui::Ui, b: &MemoryBox, me: Uuid, editor: &mut EditorUi, api: &Api) {
     let id = b.id;
     if editor.confirm_delete == Some(id) {
-        ui.label(format!(
+        ui.label(tf(
             "Take \u{201c}{}\u{201d} off your table? {} keeps it and could share it again.",
-            b.name, b.owner.display_name
+            &[&b.name, &b.owner.display_name],
         ));
         ui.horizontal(|ui| {
-            if ui.add(primary_button("Remove")).clicked() {
+            if ui.add(primary_button(t("Remove"))).clicked() {
                 api.leave_box(id, me);
+                editor.deleting = Some(id);
                 editor.confirm_delete = None;
             }
-            if ui.button("Keep it").clicked() {
+            if ui.button(t("Keep it")).clicked() {
                 editor.confirm_delete = None;
             }
         });
     } else if ui
-        .button(egui::RichText::new("Remove from my table\u{2026}").color(palette::ERROR))
+        .button(egui::RichText::new(t("Remove from my table\u{2026}")).color(palette::ERROR))
         .clicked()
     {
         editor.confirm_delete = Some(id);
@@ -705,7 +842,7 @@ fn leave_ui(ui: &mut egui::Ui, b: &MemoryBox, me: Uuid, editor: &mut EditorUi, a
 
 /// With no boxes yet, a card on the empty table invites you to start one.
 fn place_welcome_card(room: Res<Room>, mut panels: ResMut<Panels>) {
-    if room.boxes.is_empty() && !room.loading {
+    if room.boxes.is_empty() && (!room.loading || room.failed.is_some()) {
         panels.show(
             PanelKind::Welcome,
             PanelPlacement {
@@ -721,10 +858,14 @@ fn place_welcome_card(room: Res<Room>, mut panels: ResMut<Panels>) {
 fn welcome_card(
     mut contexts: Query<(&PanelContext, &mut EguiContext)>,
     mut panels: ResMut<Panels>,
-    room: Res<Room>,
+    mut room: ResMut<Room>,
+    mut replies: MessageReader<ApiReply>,
     api: Res<Api>,
     mut asked: Local<bool>,
 ) {
+    if replies.read().any(|r| matches!(r, ApiReply::BoxCreated(_))) {
+        *asked = false;
+    }
     if !panels.is_shown(PanelKind::Welcome) {
         *asked = false;
         return;
@@ -732,18 +873,34 @@ fn welcome_card(
     let Some(ctx) = panel_ctx(&mut contexts, PanelKind::Welcome) else {
         return;
     };
+    if let Some(why) = room.failed.as_ref().map(|f| f.why.clone()) {
+        card(&ctx, &mut panels, PanelKind::Welcome, |ui| {
+            title(ui, t("Your boxes are out of reach"));
+            ui.add_space(8.0);
+            ui.label(t(
+                "They are safe, but the server can't be reached right now. Trying again\u{2026}"
+            ));
+            ui.label(muted(&why).small());
+            ui.add_space(12.0);
+            if ui.add(primary_button(t("Try again"))).clicked() {
+                room.loading = true;
+                api.load_boxes();
+            }
+        });
+        return;
+    }
     card(&ctx, &mut panels, PanelKind::Welcome, |ui| {
-        title(ui, "An Empty Table");
-        small_caps(ui, "Every story needs a keeper");
+        title(ui, t("An Empty Table"));
+        small_caps(ui, t("Every story needs a keeper"));
         ui.add_space(8.0);
-        ui.label(
+        ui.label(t(
             "Begin a memory box: a little tin for notes and photos you want to keep. \
-             You can share any box with friends, and it will sit on their table too.",
-        );
+             You can share any box with friends, and it will sit on their table too."
+        ));
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!*asked, primary_button("Begin a Memory Box"))
+                .add_enabled(!*asked, primary_button(t("Begin a Memory Box")))
                 .clicked()
             {
                 *asked = true;

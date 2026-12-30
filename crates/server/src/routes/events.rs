@@ -12,7 +12,7 @@ use warp::{
     ws::{Message, WebSocket, Ws},
 };
 
-use super::{json, run, with_state};
+use super::{json, presence, run, with_state};
 use crate::{
     auth::{Session, auth, csrf, session},
     error::{AppError, AppResult, reject},
@@ -103,6 +103,10 @@ async fn serve(state: AppState, ticket: Ticket, socket: WebSocket) {
             }
         }
     }
-    state.events.unsubscribe(user, client_id);
+    if let Some(open) = state.events.unsubscribe(user, client_id)
+        && let Err(e) = presence::announce(&state, open).await
+    {
+        tracing::warn!(error = ?e, "could not announce who left a box");
+    }
     let _ = tx.close().await;
 }

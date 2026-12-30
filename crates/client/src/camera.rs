@@ -1,7 +1,7 @@
 //! The camera orbits a point on the tabletop. Drag the table (left / middle button, or
 //! one finger) or use WASD / arrow keys to pan; drag with the right button (or twist
-//! two fingers, or Q / E) to turn around it and tilt; wheel or pinch to zoom. It glides
-//! to whatever it is asked to [`FocusCamera`] on, keeping the angle it is looked from.
+//! two fingers, or Q / E) to turn around it and tilt; wheel or pinch to zoom, towards the
+//! pointer while no box is open. It glides to whatever it is asked to [`FocusCamera`] on, keeping the angle it is looked from.
 //!
 //! Over a floating card only its widgets take the pointer: bare paper passes clicks and
 //! drags on to the camera, and wheel scrolling nothing on the card used zooms (see
@@ -12,13 +12,15 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::input::touch::Touches;
 use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::render::view::Tonemapping;
+use bevy::window::PrimaryWindow;
 use bevy_egui::PrimaryEguiContext;
 
-use crate::panels::ON_TOP_LAYER;
+use crate::panels::{ON_TOP_LAYER, PanelKind, Panels};
 use crate::scene::{LOGIN_VIEW, environment_map, fog_color};
-use crate::state::AppState;
+use crate::state::{AppState, Selection};
 use crate::ui::UiPointer;
 
 const MIN_DISTANCE: f32 = 0.8;
@@ -101,7 +103,12 @@ pub struct CameraControl {
     /// The current/last pan gesture moved the camera (so the release is not a "click").
     pub moved: bool,
     mouse_button: Option<MouseButton>,
-    touch_active: bool,
+    /// Where the mouse was last frame while dragging the table.
+    mouse_at: Option<Vec2>,
+    /// The fingers came down on a widget: they are not for the camera.
+    touch_on_ui: bool,
+    /// The card the fingers came down on: pinching zooms it.
+    touch_panel: Option<PanelKind>,
     /// Distance and angle between two fingers last frame.
     pinch: Option<(f32, f32)>,
 }
@@ -177,18 +184,31 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     ));
 }
 
-/// Moves the target along the table by `delta` screen pixels (drag-the-table feel).
-fn pan_delta(cam: &mut OrbitCamera, delta: Vec2) {
-    let speed = cam.distance * 0.0016;
+/// Table seen per screen pixel at the target, for each unit of distance: at this speed the
+/// table stays under the pointer dragging it, whatever the size of the window.
+fn drag_speed(projection: &Projection, window: &Window) -> f32 {
+    let fov = match projection {
+        Projection::Perspective(p) => p.fov,
+        _ => std::f32::consts::FRAC_PI_4,
+    };
+    2.0 * (fov * 0.5).tan() / window.height().max(1.0)
+}
+
+/// Moves the target along the table by `delta` screen pixels, at `speed` per pixel for
+/// each unit of distance.
+fn pan_delta(cam: &mut OrbitCamera, delta: Vec2, speed: f32) {
+    let speed = cam.distance * speed;
     // Screen right and "towards the viewer" flattened onto the table.
     let right = Vec3::new(cam.yaw.cos(), 0.0, -cam.yaw.sin());
     let back = Vec3::new(cam.yaw.sin(), 0.0, cam.yaw.cos());
-    let mut t =
-        cam.target + (right * -delta.x + back * (-delta.y / cam.pitch.sin().max(0.2))) * speed;
+    let t = cam.target + (right * -delta.x + back * (-delta.y / cam.pitch.sin().max(0.2))) * speed;
+    cam.target = on_table(t);
+}
+
+/// Keeps a target from wandering off the table.
+fn on_table(t: Vec3) -> Vec3 {
     let flat = Vec2::new(t.x, t.z).clamp_length_max(PAN_LIMIT);
-    t.x = flat.x;
-    t.z = flat.y;
-    cam.target = t;
+    Vec3::new(flat.x, t.y, flat.y)
 }
 
 /// Turns around the target by `delta` screen pixels (right-button drag).
@@ -197,13 +217,76 @@ fn turn_delta(cam: &mut OrbitCamera, delta: Vec2) {
     cam.pitch = (cam.pitch + delta.y * TURN_SPEED).clamp(MIN_PITCH, MAX_PITCH);
 }
 
-fn zoom(cam: &mut OrbitCamera, factor: f32) {
-    cam.distance = (cam.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
+/// Zooms by `factor` (< 1 = in). `anchor` (level with the target) stays where it is on
+/// screen; without one, the target does.
+fn zoom(cam: &mut OrbitCamera, factor: f32, anchor: Option<Vec3>) {
+    let was = cam.distance;
+    cam.distance = (was * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
+    if let Some(anchor) = anchor {
+        cam.target = on_table(anchor + (cam.target - anchor) * (cam.distance / was));
+    }
 }
 
-/// Zooms by `lines` wheel notches (positive = in).
-fn zoom_lines(cam: &mut OrbitCamera, lines: f32) {
-    zoom(cam, (1.0 - lines.clamp(-3.0, 3.0) * 0.1).max(0.1));
+/// What zooming by `lines` of the wheel (positive = in) does to the distance. As much in
+/// as out: the same scrolling back returns to the same view.
+fn zoom_factor(lines: f32) -> f32 {
+    (-0.1 * lines.clamp(-10.0, 10.0)).exp()
+}
+
+/// CSS pixels of wheel scrolling that count as a line (browsers send 100 or so a notch).
+const PIXELS_PER_LINE: f32 = 60.0;
+
+/// The wheel's movement this frame in lines, up = positive. The browser backend gives
+/// physical pixels: without the scale factor, a display scaled to 150 % would zoom half as
+/// fast again.
+pub fn wheel_lines(scroll: &AccumulatedMouseScroll, window: &Window) -> f32 {
+    match scroll.unit {
+        MouseScrollUnit::Line => scroll.delta.y,
+        MouseScrollUnit::Pixel => scroll.delta.y / (PIXELS_PER_LINE * window.scale_factor()),
+    }
+}
+
+/// What a camera gesture is about, besides the pointer itself.
+#[derive(SystemParam)]
+struct Aim<'w, 's> {
+    window: Single<'w, 's, &'static Window, With<PrimaryWindow>>,
+    camera: Single<
+        'w,
+        's,
+        (
+            &'static Camera,
+            &'static GlobalTransform,
+            &'static Projection,
+        ),
+        With<OrbitCamera>,
+    >,
+    state: Res<'w, State<AppState>>,
+    selection: Res<'w, Selection>,
+}
+
+impl Aim<'_, '_> {
+    fn drag_speed(&self) -> f32 {
+        drag_speed(self.camera.2, &self.window)
+    }
+
+    /// The point zoomed towards for a pointer at `screen`: what is under it, level with
+    /// the target. `None` = the middle of the view: with a box open (its cards are placed
+    /// around it there), on the login screen, or when pointing past the table.
+    fn zoom_anchor(&self, cam: &OrbitCamera, screen: Vec2) -> Option<Vec3> {
+        if *self.state.get() != AppState::Room || self.selection.selected.is_some() {
+            return None;
+        }
+        let (camera, gt, _) = *self.camera;
+        let dir = *camera.viewport_to_world(gt, screen).ok()?.direction;
+        // From where the camera is heading, not where it has glided to so far, so that
+        // quick notches add up right.
+        let (sy, cy) = cam.yaw.sin_cos();
+        let (sp, cp) = cam.pitch.sin_cos();
+        let up = sp * cam.distance;
+        let eye = cam.target + Vec3::new(sy * cp, sp, cy * cp) * cam.distance;
+        let far = up / -dir.y;
+        (dir.y < 0.0 && far < cam.distance * 3.0).then(|| eye + dir * far)
+    }
 }
 
 fn apply_focus(mut requests: MessageReader<FocusCamera>, mut cam: Single<&mut OrbitCamera>) {
@@ -219,29 +302,43 @@ fn mouse_input(
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     ui: Res<UiPointer>,
+    aim: Aim,
     mut control: ResMut<CameraControl>,
     mut cam: Single<&mut OrbitCamera>,
 ) {
+    let cursor = aim.window.cursor_position();
     for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
         if buttons.just_pressed(button) && control.mouse_button.is_none() {
             control.moved = false;
             if !ui.over_ui && !control.grabbed {
                 control.mouse_button = Some(button);
+                control.mouse_at = cursor;
             }
         }
     }
     if let Some(button) = control.mouse_button {
         if !buttons.pressed(button) {
             control.mouse_button = None;
-        } else if motion.delta != Vec2::ZERO && !control.grabbed {
-            if motion.delta.length() > 0.5 {
+        } else if !control.grabbed {
+            // The table follows the cursor itself (raw motion comes in physical pixels).
+            let delta = match button {
+                MouseButton::Right => motion.delta,
+                _ => cursor
+                    .zip(control.mouse_at)
+                    .map_or(Vec2::ZERO, |(now, was)| now - was),
+            };
+            if delta.length() > 0.5 {
                 control.moved = true;
             }
-            if button == MouseButton::Right {
-                turn_delta(&mut cam, motion.delta);
+            if delta == Vec2::ZERO {
+            } else if button == MouseButton::Right {
+                turn_delta(&mut cam, delta);
             } else {
-                pan_delta(&mut cam, motion.delta);
+                pan_delta(&mut cam, delta, aim.drag_speed());
             }
+        }
+        if cursor.is_some() {
+            control.mouse_at = cursor;
         }
     }
 
@@ -249,57 +346,74 @@ fn mouse_input(
         // The wheel belongs to whatever is held (it turns a box being moved).
         return;
     }
-    // Over a card the wheel goes to its egui first; what no scroll area used comes back
-    // here as `ui.scroll` (in points, ~40 per notch).
-    let lines = if ui.over_panel || ui.over_ui {
-        ui.scroll / 40.0
-    } else {
-        match scroll.unit {
-            MouseScrollUnit::Line => scroll.delta.y,
-            MouseScrollUnit::Pixel => scroll.delta.y / 60.0,
-        }
-    };
+    // Over a card the wheel is the card's: it scrolls or zooms it (`panels::card`).
+    if ui.panel.is_some() || ui.over_ui {
+        return;
+    }
+    let lines = wheel_lines(&scroll, &aim.window);
     if lines != 0.0 {
-        zoom_lines(&mut cam, lines);
+        let anchor = cursor.and_then(|c| aim.zoom_anchor(&cam, c));
+        zoom(&mut cam, zoom_factor(lines), anchor);
     }
 }
 
 fn touch_input(
     touches: Res<Touches>,
     ui: Res<UiPointer>,
+    aim: Aim,
     mut control: ResMut<CameraControl>,
+    mut panels: ResMut<Panels>,
     mut cam: Single<&mut OrbitCamera>,
 ) {
     if touches.any_just_pressed() {
-        control.moved = false;
-        control.touch_active = !ui.over_ui && !control.grabbed;
+        // A second finger continues the gesture: lifting it is no click either.
+        if touches.iter().count() == 1 {
+            control.moved = false;
+            control.touch_on_ui = ui.over_ui;
+            control.touch_panel = ui.panel;
+        }
         control.pinch = None;
     }
-    let active: Vec<_> = touches.iter().collect();
+    let mut active: Vec<_> = touches.iter().collect();
+    // Always in the same order, or the angle between two of them would jump about.
+    active.sort_by_key(|t| t.id());
     if active.is_empty() {
-        control.touch_active = false;
+        control.touch_on_ui = false;
         control.pinch = None;
         return;
     }
-    if !control.touch_active || control.grabbed {
+    if control.touch_on_ui || control.grabbed {
         return;
     }
     match active.as_slice() {
         [t] => {
+            control.pinch = None;
             let d = t.delta();
             if d.length() > 0.5 {
                 control.moved = true;
             }
-            pan_delta(&mut cam, d);
+            pan_delta(&mut cam, d, aim.drag_speed());
         }
         [a, b, ..] => {
-            // Pinch to zoom, twist to turn, move both fingers to pan.
+            // Pinch to zoom, twist to turn; both fingers up or down tilt, sideways pan.
             let span = b.position() - a.position();
             let (dist, angle) = (span.length(), span.y.atan2(span.x));
+            if let Some(kind) = control.touch_panel {
+                if let Some((was, _)) = control.pinch
+                    && was > 1.0
+                {
+                    panels.zoom_by(kind, dist / was);
+                }
+                control.pinch = Some((dist, angle));
+                control.moved = true;
+                return;
+            }
             if let Some((prev_dist, prev_angle)) = control.pinch
                 && dist > 1.0
             {
-                zoom(&mut cam, prev_dist / dist);
+                let middle = (a.position() + b.position()) * 0.5;
+                let anchor = aim.zoom_anchor(&cam, middle);
+                zoom(&mut cam, prev_dist / dist, anchor);
                 let twist = (angle - prev_angle + std::f32::consts::PI)
                     .rem_euclid(std::f32::consts::TAU)
                     - std::f32::consts::PI;
@@ -307,7 +421,12 @@ fn touch_input(
             }
             control.pinch = Some((dist, angle));
             control.moved = true;
-            pan_delta(&mut cam, (a.delta() + b.delta()) * 0.5);
+            let both = (a.delta() + b.delta()) * 0.5;
+            // (Only if they go the same way: a pinch upright isn't a tilt.)
+            if a.delta().y * b.delta().y > 0.0 {
+                turn_delta(&mut cam, Vec2::new(0.0, both.y));
+            }
+            pan_delta(&mut cam, Vec2::new(both.x, 0.0), aim.drag_speed());
         }
         [] => {}
     }
@@ -338,9 +457,9 @@ fn keyboard_input(
         dir.y += 1.0;
     }
     if dir != Vec2::ZERO {
-        // Same feel as dragging: about 0.8 × distance per second.
-        let step = dir.normalize() * time.delta_secs() * 500.0;
-        pan_delta(&mut cam, -step);
+        // About 0.8 × distance per second.
+        let step = dir.normalize() * time.delta_secs();
+        pan_delta(&mut cam, -step, 0.8);
     }
     let mut turn = 0.0;
     if keys.pressed(KeyCode::KeyQ) {

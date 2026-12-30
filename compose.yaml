@@ -1,0 +1,86 @@
+# The whole app: HTTPS proxy, server, Postgres and image storage. See docs/deploy.md.
+#   cp .env.example .env   (and fill it in)
+#   docker compose up -d
+name: storykeep
+
+services:
+  proxy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    depends_on:
+      - app
+
+  app:
+    build: .
+    image: ${STORYKEEP_IMAGE:-storykeep}
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://storykeep:${POSTGRES_PASSWORD:?set it in .env}@db:5432/storykeep
+      S3_ENDPOINT: http://s3:8333
+      S3_ACCESS_KEY: storykeep
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?set it in .env}
+      S3_BUCKET: storykeep-images
+      COOKIE_SECURE: "true"
+      # Only the proxy (and this machine) can reach the server.
+      TRUST_PROXY: "true"
+    # http://localhost:3030 on this machine only: browsers trust localhost as it is, while
+    # the proxy's certificate for it is one they don't know.
+    ports:
+      - "127.0.0.1:${APP_PORT:-3030}:3030"
+    depends_on:
+      db:
+        condition: service_healthy
+      s3:
+        condition: service_healthy
+
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: storykeep
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+      POSTGRES_DB: storykeep
+    # For psql and the like, from this machine only.
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "storykeep"]
+      interval: 5s
+      retries: 12
+
+  s3:
+    image: chrislusf/seaweedfs:4.55
+    restart: unless-stopped
+    command: server -dir=/data -ip=s3 -ip.bind=0.0.0.0 -filer -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
+    configs:
+      - source: s3
+        target: /etc/seaweedfs/s3.json
+    volumes:
+      - images:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      retries: 24
+
+configs:
+  s3:
+    content: |
+      {"identities": [{"name": "storykeep",
+        "credentials": [{"accessKey": "storykeep", "secretKey": "${S3_SECRET_KEY}"}],
+        "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}
+
+volumes:
+  caddy:
+  db:
+  images:

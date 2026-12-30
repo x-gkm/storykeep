@@ -2,12 +2,13 @@
 //!
 //! Everything here is `async` + `!Send` and is driven by `wasm_bindgen_futures::spawn_local`.
 
+use crate::lang::{t, tf};
 use storykeep_shared::{ALLOWED_IMAGE_TYPES, ApiError, CLIENT_ID_HEADER, MAX_IMAGE_BYTES};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Blob, File, FormData, Headers, HtmlImageElement, HtmlInputElement, ImageBitmap, OffscreenCanvas,
-    OffscreenCanvasRenderingContext2d, Request, RequestCredentials, RequestInit, Response,
+    Blob, File, FormData, Headers, HtmlImageElement, HtmlInputElement, ImageBitmap, HtmlCanvasElement,
+    CanvasRenderingContext2d, Request, RequestCredentials, RequestInit, Response,
 };
 
 /// Header the server requires on state-changing requests (CSRF protection).
@@ -42,7 +43,32 @@ impl std::fmt::Display for HttpFailure {
     }
 }
 
+/// Longest wait for an answer, and for one to an upload (seconds).
+const PATIENCE: u32 = 20;
+const UPLOAD_PATIENCE: u32 = 180;
+
+/// Gives up on a request after `secs`: on a network that went away it would never end.
+fn give_up_after(init: &RequestInit, secs: u32) {
+    init.set_signal(Some(&web_sys::AbortSignal::timeout_with_u32(secs * 1000)));
+}
+
+/// A request that got no answer at all. (What the browser says about it is in English and
+/// for programmers.)
+fn unreachable(e: JsValue) -> HttpFailure {
+    let failure = js_err("network error", e);
+    bevy::log::warn!("{failure}");
+    if failure.message.starts_with("network error") {
+        HttpFailure::network(t("Server is unreachable"))
+    } else {
+        failure
+    }
+}
+
 fn js_err(prefix: &str, v: JsValue) -> HttpFailure {
+    let name = js_sys::Reflect::get(&v, &"name".into()).ok();
+    if name.and_then(|n| n.as_string()).as_deref() == Some("TimeoutError") {
+        return HttpFailure::network(t("The server took too long to answer"));
+    }
     let detail = v
         .as_string()
         .or_else(|| {
@@ -57,6 +83,50 @@ pub enum Body {
     Empty,
     Json(String),
     Form(FormData),
+}
+
+/// Where the chosen language is remembered in this browser.
+const LANGUAGE_KEY: &str = "storykeep-language";
+
+/// The language chosen here before, else the browser's own.
+pub fn restore_language() {
+    use crate::lang::{Lang, set};
+    let browser = || web_sys::window().and_then(|w| w.navigator().language());
+    let code = recall(LANGUAGE_KEY).or_else(browser);
+    set(if code.is_some_and(|c| c.starts_with("tr")) {
+        Lang::Tr
+    } else {
+        Lang::En
+    });
+}
+
+pub fn choose_language(lang: crate::lang::Lang) {
+    crate::lang::set(lang);
+    remember(LANGUAGE_KEY, lang.code());
+    if let Some(root) = document().and_then(|d| d.document_element()) {
+        let _ = root.set_attribute("lang", lang.code());
+    }
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// Keeps a small setting in this browser (if it lets us).
+pub fn remember(key: &str, value: &str) {
+    if let Some(storage) = storage() {
+        let _ = storage.set_item(key, value);
+    }
+}
+
+pub fn forget(key: &str) {
+    if let Some(storage) = storage() {
+        let _ = storage.remove_item(key);
+    }
+}
+
+pub fn recall(key: &str) -> Option<String> {
+    storage()?.get_item(key).ok().flatten()
 }
 
 thread_local! {
@@ -77,6 +147,14 @@ pub async fn fetch(method: &str, path: &str, body: Body) -> Result<Response, Htt
     let init = RequestInit::new();
     init.set_method(method);
     init.set_credentials(RequestCredentials::SameOrigin);
+    give_up_after(
+        &init,
+        if matches!(body, Body::Form(_)) {
+            UPLOAD_PATIENCE
+        } else {
+            PATIENCE
+        },
+    );
     let headers = Headers::new().map_err(|e| js_err("headers", e))?;
     headers
         .set("Accept", "application/json")
@@ -107,9 +185,9 @@ pub async fn fetch(method: &str, path: &str, body: Body) -> Result<Response, Htt
     let request = Request::new_with_str_and_init(path, &init).map_err(|e| js_err("request", e))?;
     let response: Response = JsFuture::from(window.fetch_with_request(&request))
         .await
-        .map_err(|e| js_err("network error", e))?
+        .map_err(|e| unreachable(e))?
         .dyn_into()
-        .map_err(|e| js_err("network error", e))?;
+        .map_err(|e| unreachable(e))?;
 
     if response.ok() {
         return Ok(response);
@@ -117,11 +195,11 @@ pub async fn fetch(method: &str, path: &str, body: Body) -> Result<Response, Htt
     let status = response.status();
     let text = response_text(&response).await.unwrap_or_default();
     let message = serde_json::from_str::<ApiError>(&text)
-        .map(|e| e.message)
+        .map(|e| crate::lang::server(&e.message))
         .unwrap_or_else(|_| match status {
-            401 => "Not logged in".to_owned(),
-            502..=504 => "Server is unreachable".to_owned(),
-            _ => format!("Request failed (HTTP {status})"),
+            401 => t("Not logged in").to_owned(),
+            502..=504 => t("Server is unreachable").to_owned(),
+            _ => tf("Request failed (HTTP {})", &[&status]),
         });
     Err(HttpFailure { status, message })
 }
@@ -170,13 +248,7 @@ pub async fn decode_image(blob: Blob) -> Result<DecodedImage, HttpFailure> {
     let th = ((h as f32 * scale).round() as u32).max(1);
 
     let result = (|| {
-        let canvas = OffscreenCanvas::new(tw, th).map_err(|e| js_err("canvas", e))?;
-        let ctx: OffscreenCanvasRenderingContext2d = canvas
-            .get_context("2d")
-            .map_err(|e| js_err("canvas", e))?
-            .ok_or_else(|| HttpFailure::network("canvas: no 2d context"))?
-            .dyn_into()
-            .map_err(|e| js_err("canvas", e.into()))?;
+        let ctx = canvas_2d(tw, th).map_err(HttpFailure::network)?;
         ctx.draw_image_with_image_bitmap_and_dw_and_dh(&bitmap, 0.0, 0.0, tw as f64, th as f64)
             .map_err(|e| js_err("draw image", e))?;
         let data = ctx
@@ -192,6 +264,254 @@ pub async fn decode_image(blob: Blob) -> Result<DecodedImage, HttpFailure> {
     result
 }
 
+/// Gets something from another site: without cookies or headers of ours.
+pub async fn fetch_elsewhere(url: &str) -> Result<Response, HttpFailure> {
+    let window = web_sys::window().ok_or_else(|| HttpFailure::network("no window"))?;
+    let init = RequestInit::new();
+    init.set_credentials(RequestCredentials::Omit);
+    give_up_after(&init, PATIENCE);
+    let response: Response = JsFuture::from(window.fetch_with_str_and_init(url, &init))
+        .await
+        .map_err(|e| unreachable(e))?
+        .dyn_into()
+        .map_err(|e| unreachable(e))?;
+    if response.ok() {
+        Ok(response)
+    } else {
+        Err(HttpFailure {
+            status: response.status(),
+            message: format!("HTTP {}", response.status()),
+        })
+    }
+}
+
+async fn bitmap_from(url: &str) -> Result<ImageBitmap, HttpFailure> {
+    let blob = response_blob(&fetch_elsewhere(url).await?).await?;
+    let window = web_sys::window().ok_or_else(|| HttpFailure::network("no window"))?;
+    let promise = window
+        .create_image_bitmap_with_blob(&blob)
+        .map_err(|e| js_err("decode image", e))?;
+    JsFuture::from(promise)
+        .await
+        .map_err(|e| js_err("decode image", e))?
+        .dyn_into()
+        .map_err(|e| js_err("decode image", e))
+}
+
+/// The map around a place, with a pin on it: the picture on its card.
+pub async fn render_map(lat: f64, lon: f64) -> Result<DecodedImage, HttpFailure> {
+    use crate::map::{ATTRIBUTION, CARD_ZOOM, TILE, project, tile_url};
+    let (w, h) = (640_u32, 480_u32);
+    let failed = |e: String| HttpFailure::network(e);
+    let ctx = canvas_2d(w, h).map_err(failed)?;
+    let n = 1_i64 << CARD_ZOOM;
+    let [x, y] = project(lat, lon).map(|v| v * n as f64 * TILE);
+    let (left, top) = (x - w as f64 / 2.0, y - h as f64 / 2.0);
+    let range = |from: f64, size: u32| {
+        (from / TILE).floor() as i64..=((from + size as f64) / TILE).floor() as i64
+    };
+    for ty in range(top, h) {
+        if !(0..n).contains(&ty) {
+            continue;
+        }
+        for tx in range(left, w) {
+            let tile = bitmap_from(&tile_url(CARD_ZOOM, tx.rem_euclid(n), ty)).await?;
+            ctx.draw_image_with_image_bitmap(
+                &tile,
+                tx as f64 * TILE - left,
+                ty as f64 * TILE - top,
+            )
+            .map_err(|e| js_err("map", e))?;
+            tile.close();
+        }
+    }
+    // Printed, not on a screen: a little yellowed.
+    ctx.set_fill_style_str("rgba(190,150,90,0.14)");
+    ctx.fill_rect(0.0, 0.0, w as f64, h as f64);
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    ctx.set_fill_style_str("#8c261a");
+    ctx.begin_path();
+    ctx.move_to(cx - 17.0, cy - 40.0);
+    ctx.line_to(cx + 17.0, cy - 40.0);
+    ctx.line_to(cx, cy);
+    ctx.fill();
+    for (r, color) in [(21.0, "#8c261a"), (8.0, "#f6efe2")] {
+        ctx.set_fill_style_str(color);
+        ctx.begin_path();
+        ctx.arc(cx, cy - 50.0, r, 0.0, std::f64::consts::TAU)
+            .map_err(|e| js_err("map", e))?;
+        ctx.fill();
+    }
+    ctx.set_font("13px sans-serif");
+    ctx.set_fill_style_str("rgba(255,255,255,0.75)");
+    ctx.fill_rect(w as f64 - 118.0, h as f64 - 20.0, 118.0, 20.0);
+    ctx.set_fill_style_str("#333");
+    ctx.fill_text(ATTRIBUTION, w as f64 - 112.0, h as f64 - 6.0)
+        .map_err(|e| js_err("map", e))?;
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        rgba: pixels(&ctx, w, h).map_err(failed)?,
+    })
+}
+
+/// Asks the browser where we are (it asks the user first).
+pub fn locate(on_answer: impl FnOnce(Result<(f64, f64), String>) + 'static) {
+    use js_sys::{Function, Reflect};
+    let get = |o: &JsValue, key: &str| Reflect::get(o, &key.into()).unwrap_or_default();
+    let geolocation = web_sys::window()
+        .map(|w| get(&w.navigator(), "geolocation"))
+        .unwrap_or_default();
+    let Ok(ask) = get(&geolocation, "getCurrentPosition").dyn_into::<Function>() else {
+        on_answer(Err("no geolocation".into()));
+        return;
+    };
+    // Exactly one of the two is called.
+    let answer = std::rc::Rc::new(std::cell::Cell::new(Some(on_answer)));
+    let failed = answer.clone();
+    let ok = Closure::once_into_js(move |p: JsValue| {
+        let coords = get(&p, "coords");
+        let n = |key: &str| get(&coords, key).as_f64();
+        if let Some(answer) = answer.take() {
+            answer(n("latitude").zip(n("longitude")).ok_or("no position".into()));
+        }
+    });
+    let err = Closure::once_into_js(move |e: JsValue| {
+        if let Some(answer) = failed.take() {
+            answer(Err(get(&e, "message").as_string().unwrap_or_default()));
+        }
+    });
+    let options = js_sys::Object::new();
+    let _ = Reflect::set(&options, &"timeout".into(), &15_000.into());
+    let _ = ask.call3(&geolocation, &ok, &err, &options);
+}
+
+/// Opens another site in a new tab.
+pub fn open_elsewhere(url: &str) {
+    if let Some(window) = web_sys::window() {
+        let _ = window.open_with_url_and_target_and_features(url, "_blank", "noopener");
+    }
+}
+
+/// The time now. (`Utc::now` has no clock to read in the browser.)
+pub fn now() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_millis(js_sys::Date::now() as i64).unwrap_or_default()
+}
+
+/// A moment by the clock on the wall here.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LocalTime {
+    pub year: u32,
+    /// 1..=12.
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+impl LocalTime {
+    pub fn of(at: chrono::DateTime<chrono::Utc>) -> Self {
+        let d = js_sys::Date::new(&(at.timestamp_millis() as f64).into());
+        Self {
+            year: d.get_full_year(),
+            month: d.get_month() + 1,
+            day: d.get_date(),
+            hour: d.get_hours(),
+            minute: d.get_minutes(),
+        }
+    }
+
+    /// `None` if there is no such day (31 February).
+    pub fn to_utc(self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let d = js_sys::Date::new_with_year_month_day_hr_min(
+            self.year,
+            self.month as i32 - 1,
+            self.day as i32,
+            self.hour as i32,
+            self.minute as i32,
+        );
+        let at = chrono::DateTime::from_timestamp_millis(d.get_time() as i64)?;
+        (d.get_date() == self.day).then_some(at)
+    }
+}
+
+/// Date and time by the clock here.
+pub fn local_text(at: chrono::DateTime<chrono::Utc>) -> String {
+    let l = LocalTime::of(at);
+    match crate::lang::get() {
+        crate::lang::Lang::Tr => format!(
+            "{:02}.{:02}.{} {:02}:{:02}",
+            l.day, l.month, l.year, l.hour, l.minute
+        ),
+        crate::lang::Lang::En => format!(
+            "{}-{:02}-{:02} {:02}:{:02}",
+            l.year, l.month, l.day, l.hour, l.minute
+        ),
+    }
+}
+
+/// Draws a sealed letter ([`NOTE_TEXTURE`] sized): an envelope with `title` written on it,
+/// when it may be opened, and a wax seal.
+pub fn render_envelope(title: &str, opens: &str) -> Result<Vec<u8>, String> {
+    let (w, h) = NOTE_TEXTURE;
+    let err = |e: JsValue| js_err("letter", e).message;
+    let ctx = canvas_2d(w, h)?;
+    let (wf, hf) = (w as f64, h as f64);
+    ctx.set_fill_style_str("#ead9b8");
+    ctx.fill_rect(0.0, 0.0, wf, hf);
+    for i in 0..900u32 {
+        let at = |k: u32| hash01(i * 4 + k + 9000);
+        ctx.set_fill_style_str(if at(3) < 0.5 {
+            "rgba(120,85,40,0.09)"
+        } else {
+            "rgba(255,250,235,0.22)"
+        });
+        ctx.fill_rect(at(0) * wf, at(1) * hf, 2.0 + at(2) * 9.0, 1.5);
+    }
+    // The flap, casting a little shade.
+    let (mx, tip) = (wf / 2.0, hf * 0.56);
+    for (dy, color) in [(7.0, "rgba(70,45,15,0.25)"), (0.0, "#e2cda4")] {
+        ctx.set_fill_style_str(color);
+        ctx.begin_path();
+        ctx.move_to(0.0, 0.0);
+        ctx.line_to(wf, 0.0);
+        ctx.line_to(mx, tip + dy);
+        ctx.fill();
+    }
+    ctx.set_stroke_style_str("rgba(110,75,30,0.4)");
+    ctx.set_line_width(2.0);
+    ctx.begin_path();
+    ctx.move_to(0.0, hf);
+    ctx.line_to(mx - 60.0, tip - 10.0);
+    ctx.move_to(wf, hf);
+    ctx.line_to(mx + 60.0, tip - 10.0);
+    ctx.stroke();
+    // Wax, not quite round.
+    let r = 58.0;
+    for (grow, color) in [(8.0, "rgba(50,10,5,0.35)"), (0.0, "#8f1d16"), (-16.0, "#a92a20")] {
+        ctx.set_fill_style_str(color);
+        ctx.begin_path();
+        for i in 0..48 {
+            let a = i as f64 / 48.0 * std::f64::consts::TAU;
+            let wobble = r + grow + 5.0 * (a * 5.0).sin() + 3.0 * (a * 9.0 + 1.0).cos();
+            ctx.line_to(mx + wobble * a.cos(), tip + wobble * a.sin());
+        }
+        ctx.fill();
+    }
+    ctx.set_text_align("center");
+    ctx.set_fill_style_str("#6d120d");
+    ctx.set_font("bold 54px Georgia, serif");
+    ctx.fill_text("S", mx, tip + 18.0).map_err(err)?;
+    ctx.set_fill_style_str("#3a2c25");
+    ctx.set_font("bold 46px Georgia, 'Times New Roman', serif");
+    if let Some(line) = wrap(&ctx, title.trim(), wf - 80.0, 1).first() {
+        ctx.fill_text(line, mx, hf - 78.0).map_err(err)?;
+    }
+    ctx.set_font("30px Georgia, 'Times New Roman', serif");
+    ctx.fill_text(opens, mx, hf - 32.0).map_err(err)?;
+    pixels(&ctx, w, h)
+}
+
 /// Size of the texture a note is drawn on (4:3, like an index card).
 pub const NOTE_TEXTURE: (u32, u32) = (768, 576);
 /// Notes are laid out on a 512 × 384 card, drawn at this scale.
@@ -203,13 +523,7 @@ pub fn render_note(title: &str, body: &str) -> Result<Vec<u8>, String> {
     let (w, h) = NOTE_TEXTURE;
     let (wf, hf) = (w as f64 / NOTE_SCALE, h as f64 / NOTE_SCALE);
     let err = |e: JsValue| js_err("note", e).message;
-    let canvas = OffscreenCanvas::new(w, h).map_err(err)?;
-    let ctx: OffscreenCanvasRenderingContext2d = canvas
-        .get_context("2d")
-        .map_err(err)?
-        .ok_or("note: no 2d context")?
-        .dyn_into()
-        .map_err(|e| err(e.into()))?;
+    let ctx = canvas_2d(w, h)?;
 
     const PAD: f64 = 30.0;
     const TITLE_LINE: f64 = 44.0;
@@ -219,6 +533,29 @@ pub fn render_note(title: &str, body: &str) -> Result<Vec<u8>, String> {
 
     ctx.scale(NOTE_SCALE, NOTE_SCALE).map_err(err)?;
     ctx.set_fill_style_str("#fbf6ea");
+    ctx.fill_rect(0.0, 0.0, wf, hf);
+    // Paper: fibres and specks, a little darker towards the edges.
+    for i in 0..700u32 {
+        let at = |k: u32| hash01(i * 5 + k);
+        let (x, y) = (at(0) * wf, at(1) * hf);
+        let (turn, long) = (at(2) * std::f64::consts::TAU, 1.0 + at(3) * 7.0);
+        ctx.set_stroke_style_str(if at(4) < 0.5 {
+            "rgba(150,120,80,0.10)"
+        } else {
+            "rgba(255,255,255,0.35)"
+        });
+        ctx.set_line_width(0.8);
+        ctx.begin_path();
+        ctx.move_to(x, y);
+        ctx.line_to(x + long * turn.cos(), y + long * turn.sin());
+        ctx.stroke();
+    }
+    let edge = ctx
+        .create_radial_gradient(wf / 2.0, hf / 2.0, hf * 0.45, wf / 2.0, hf / 2.0, wf * 0.66)
+        .map_err(err)?;
+    edge.add_color_stop(0.0, "rgba(150,110,60,0)").map_err(err)?;
+    edge.add_color_stop(1.0, "rgba(150,110,60,0.22)").map_err(err)?;
+    ctx.set_fill_style_canvas_gradient(&edge);
     ctx.fill_rect(0.0, 0.0, wf, hf);
     // Ruling: a red header line and faint blue lines under each text line.
     ctx.set_line_width(2.0);
@@ -263,7 +600,7 @@ pub fn render_note(title: &str, body: &str) -> Result<Vec<u8>, String> {
 /// Word-wraps `text` to at most `max_lines` lines of `max_width` pixels in the current
 /// font, ending with an ellipsis if it doesn't fit.
 fn wrap(
-    ctx: &OffscreenCanvasRenderingContext2d,
+    ctx: &CanvasRenderingContext2d,
     text: &str,
     max_width: f64,
     max_lines: usize,
@@ -323,10 +660,18 @@ fn wrap(
     lines
 }
 
-fn canvas_2d(w: u32, h: u32) -> Result<OffscreenCanvasRenderingContext2d, String> {
+fn canvas_2d(w: u32, h: u32) -> Result<CanvasRenderingContext2d, String> {
     let err = |e: JsValue| js_err("canvas", e).message;
-    OffscreenCanvas::new(w, h)
+    // (Not an `OffscreenCanvas`: Safari has those only since 16.4.)
+    let canvas: HtmlCanvasElement = web_sys::window()
+        .and_then(|w| w.document())
+        .ok_or("no document")?
+        .create_element("canvas")
         .map_err(err)?
+        .unchecked_into();
+    canvas.set_width(w);
+    canvas.set_height(h);
+    canvas
         .get_context("2d")
         .map_err(err)?
         .ok_or("canvas: no 2d context")?
@@ -334,7 +679,7 @@ fn canvas_2d(w: u32, h: u32) -> Result<OffscreenCanvasRenderingContext2d, String
         .map_err(|e| err(e.into()))
 }
 
-fn pixels(ctx: &OffscreenCanvasRenderingContext2d, w: u32, h: u32) -> Result<Vec<u8>, String> {
+fn pixels(ctx: &CanvasRenderingContext2d, w: u32, h: u32) -> Result<Vec<u8>, String> {
     let data = ctx
         .get_image_data(0.0, 0.0, w as f64, h as f64)
         .map_err(|e| js_err("canvas", e).message)?;
@@ -399,29 +744,104 @@ pub fn render_sepia_photo(seed: u32) -> Result<Vec<u8>, String> {
     pixels(&ctx, w, h)
 }
 
-/// Validates a picked file client-side (the server re-checks by sniffing the bytes).
-pub fn check_image_file(file: &File) -> Result<(), String> {
-    let size = file.size() as usize;
-    if size > MAX_IMAGE_BYTES {
-        return Err(format!(
-            "Image is too large ({:.1} MiB, max {} MiB)",
-            size as f64 / (1024.0 * 1024.0),
-            MAX_IMAGE_BYTES / (1024 * 1024)
-        ));
-    }
+/// Longest edge of a photo as uploaded (pixels): more than the scene or a card shows.
+const PHOTO_EDGE: u32 = 2048;
+const PHOTO_QUALITY: f64 = 0.82;
+/// Photos over this many bytes are longer than [`PHOTO_EDGE`] for sure.
+const LARGE_FILE: f64 = 5.0 * 1024.0 * 1024.0;
+/// Largest file worth reading at all; what matters is its size once made smaller.
+const MAX_PICKED_BYTES: f64 = 60.0 * 1024.0 * 1024.0;
+
+/// Checks a picked file and makes a photo smaller, then builds the multipart body for
+/// `POST /api/images`. (The server re-checks by sniffing the bytes.)
+pub async fn image_form(file: &File) -> Result<FormData, HttpFailure> {
     let ty = file.type_();
     if !ty.is_empty() && !ALLOWED_IMAGE_TYPES.contains(&ty.as_str()) {
-        return Err(format!("Unsupported image type {ty}"));
+        return Err(HttpFailure::network(tf("Unsupported image type {}", &[&ty])));
     }
-    Ok(())
-}
-
-/// Builds the multipart body for `POST /api/images`.
-pub fn image_form(file: &File) -> Result<FormData, HttpFailure> {
+    let too_large = |size: f64, max: f64| {
+        HttpFailure::network(tf(
+            "Image is too large ({} MiB, max {} MiB)",
+            &[
+                &format!("{:.1}", size / (1024.0 * 1024.0)),
+                &(max / (1024.0 * 1024.0)),
+            ],
+        ))
+    };
+    if file.size() > MAX_PICKED_BYTES {
+        return Err(too_large(file.size(), MAX_PICKED_BYTES));
+    }
+    // A GIF may move: left alone. If it can't be made smaller, the file goes as it is.
+    let smaller = if ty == "image/gif" {
+        None
+    } else {
+        shrink(file)
+            .await
+            .inspect_err(|e| bevy::log::warn!("could not shrink the photo: {e}"))
+            .ok()
+            .filter(|b| b.size() < file.size())
+    };
+    let blob: &Blob = smaller.as_ref().unwrap_or(file);
+    if blob.size() > MAX_IMAGE_BYTES as f64 {
+        return Err(too_large(blob.size(), MAX_IMAGE_BYTES as f64));
+    }
     let form = FormData::new().map_err(|e| js_err("form", e))?;
-    form.append_with_blob_and_filename("file", file, &file.name())
+    form.append_with_blob_and_filename("file", blob, &file.name())
         .map_err(|e| js_err("form", e))?;
     Ok(form)
+}
+
+/// The photo at most [`PHOTO_EDGE`] long, encoded again. That also leaves out what the
+/// camera wrote into the file, such as where it was taken.
+async fn shrink(file: &File) -> Result<Blob, HttpFailure> {
+    let window = web_sys::window().ok_or_else(|| HttpFailure::network("no window"))?;
+    // A picture of a new phone takes 200 MB opened at its full size: those are opened
+    // smaller at once. (Only those: small ones would be blown up.)
+    let promise = if file.size() > LARGE_FILE {
+        let options = web_sys::ImageBitmapOptions::new();
+        options.set_resize_width(PHOTO_EDGE);
+        options.set_resize_quality(web_sys::ResizeQuality::High);
+        window.create_image_bitmap_with_blob_and_image_bitmap_options(file, &options)
+    } else {
+        window.create_image_bitmap_with_blob(file)
+    }
+    .map_err(|e| js_err("decode image", e))?;
+    let bitmap: ImageBitmap = JsFuture::from(promise)
+        .await
+        .map_err(|e| js_err("decode image", e))?
+        .dyn_into()
+        .map_err(|e| js_err("decode image", e))?;
+    let (w, h) = (bitmap.width().max(1), bitmap.height().max(1));
+    let scale = (PHOTO_EDGE as f64 / w.max(h) as f64).min(1.0);
+    let size = |v: u32| ((v as f64 * scale).round() as u32).max(1);
+    let (tw, th) = (size(w), size(h));
+    let ctx = canvas_2d(tw, th).map_err(HttpFailure::network)?;
+    let drawn =
+        ctx.draw_image_with_image_bitmap_and_dw_and_dh(&bitmap, 0.0, 0.0, tw as f64, th as f64);
+    bitmap.close();
+    drawn.map_err(|e| js_err("draw image", e))?;
+    // JPEG has no transparency; WebP does (a browser that can't write it gives a PNG).
+    let kind = if file.type_() == "image/jpeg" {
+        "image/jpeg"
+    } else {
+        "image/webp"
+    };
+    let canvas = ctx.canvas().ok_or_else(|| HttpFailure::network("no canvas"))?;
+    let mut failed = None;
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        let done: &js_sys::Function = &resolve;
+        failed = canvas
+            .to_blob_with_type_and_encoder_options(done, kind, &PHOTO_QUALITY.into())
+            .err();
+    });
+    if let Some(e) = failed {
+        return Err(js_err("encode image", e));
+    }
+    JsFuture::from(promise)
+        .await
+        .map_err(|e| js_err("encode image", e))?
+        .dyn_into()
+        .map_err(|e| js_err("encode image", e))
 }
 
 /// Opens the browser's file picker (via a detached `<input type=file>`) and calls
@@ -535,4 +955,182 @@ pub async fn rasterize_image(url: &str, size: u32) -> Result<Vec<u8>, String> {
     ctx.draw_image_with_html_image_element_and_dw_and_dh(&image, 0.0, 0.0, s, s)
         .map_err(err)?;
     pixels(&ctx, size, size)
+}
+
+// ---------------------------------------------------------------------------------------
+// The page around the canvas (`index.html`)
+// ---------------------------------------------------------------------------------------
+
+fn document() -> Option<web_sys::Document> {
+    web_sys::window()?.document()
+}
+
+fn element(id: &str) -> Option<web_sys::HtmlElement> {
+    document()?.get_element_by_id(id)?.dyn_into().ok()
+}
+
+fn input_element(id: &str) -> Option<HtmlInputElement> {
+    element(id)?.dyn_into().ok()
+}
+
+pub fn set_text(id: &str, text: &str) {
+    if let Some(e) = element(id) {
+        e.set_text_content(Some(text));
+    }
+}
+
+pub fn set_attribute(id: &str, name: &str, value: &str) {
+    if let Some(e) = element(id) {
+        let _ = e.set_attribute(name, value);
+    }
+}
+
+pub fn show(id: &str, shown: bool) {
+    if let Some(e) = element(id) {
+        e.set_hidden(!shown);
+    }
+}
+
+pub fn enable(id: &str, enabled: bool) {
+    if let Some(e) = element(id) {
+        let _ = e.toggle_attribute_with_force("disabled", !enabled);
+    }
+}
+
+pub fn focus(id: &str) {
+    if let Some(e) = element(id) {
+        let _ = e.focus();
+    }
+}
+
+pub fn input(id: &str) -> String {
+    input_element(id).map(|i| i.value()).unwrap_or_default()
+}
+
+pub fn set_input(id: &str, value: &str) {
+    if let Some(i) = input_element(id) {
+        i.set_value(value);
+    }
+}
+
+/// Tells screen readers what happened in the scene.
+pub fn say(text: &str) {
+    set_text("said", text);
+}
+
+/// Calls one of the page's own functions (`window.storykeep`).
+fn page(function: &str) {
+    let get = |o: &JsValue, k: &str| js_sys::Reflect::get(o, &k.into()).unwrap_or_default();
+    let ours = web_sys::window()
+        .map(|w| get(&w, "storykeep"))
+        .unwrap_or_default();
+    if let Ok(f) = get(&ours, function).dyn_into::<js_sys::Function>() {
+        let _ = f.call0(&ours);
+    }
+}
+
+/// The scene is on screen: the loading picture goes.
+pub fn started() {
+    page("started");
+}
+
+pub fn reload() {
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().reload();
+    }
+}
+
+/// Whether the server has another build of the client than the one running here.
+pub async fn is_outdated() -> bool {
+    async fn latest() -> Result<String, HttpFailure> {
+        response_text(&fetch("GET", "/", Body::Empty).await?).await
+    }
+    // The program's file is named after what is in it.
+    let name = |page: &str| {
+        let start = page.find("storykeep-client-")?;
+        let rest = &page[start..];
+        Some(rest[..rest.find(['.', '_'])?].to_owned())
+    };
+    let running = document()
+        .and_then(|d| d.document_element())
+        .and_then(|e| name(&e.outer_html()));
+    match (running, latest().await) {
+        (Some(running), Ok(page)) => name(&page).is_some_and(|n| n != running),
+        _ => false,
+    }
+}
+
+/// Calls `f` whenever the page can be expected to have a connection again: back online, or
+/// looked at again.
+pub fn on_return(f: impl Fn() + Clone + 'static) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let g = f.clone();
+    let online = Closure::<dyn FnMut()>::new(move || g());
+    let _ = window.add_event_listener_with_callback("online", online.as_ref().unchecked_ref());
+    online.forget();
+    let Some(document) = window.document() else {
+        return;
+    };
+    let d = document.clone();
+    let seen = Closure::<dyn FnMut()>::new(move || {
+        if d.visibility_state() == web_sys::VisibilityState::Visible {
+            f();
+        }
+    });
+    let _ =
+        document.add_event_listener_with_callback("visibilitychange", seen.as_ref().unchecked_ref());
+    seen.forget();
+}
+
+/// What was done in a form of the page, for a system to pick up.
+pub struct FormEvents<T> {
+    tx: async_channel::Sender<T>,
+    rx: async_channel::Receiver<T>,
+}
+
+impl<T> Default for FormEvents<T> {
+    fn default() -> Self {
+        let (tx, rx) = async_channel::unbounded();
+        Self { tx, rx }
+    }
+}
+
+impl<T: Copy + 'static> FormEvents<T> {
+    /// Reports `what` whenever `event` happens to element `id` (which then doesn't do
+    /// what it would by itself: submitting a form would leave the page).
+    pub fn on(&self, id: &str, event: &str, what: T) {
+        let tx = self.tx.clone();
+        self.listen(id, event, move |e| {
+            e.prevent_default();
+            let _ = tx.try_send(what);
+        });
+    }
+
+    pub fn on_key(&self, id: &str, key: &'static str, what: T) {
+        let tx = self.tx.clone();
+        self.listen(id, "keydown", move |e| {
+            if e.dyn_ref::<web_sys::KeyboardEvent>()
+                .is_some_and(|e| e.key() == key)
+            {
+                let _ = tx.try_send(what);
+            }
+        });
+    }
+
+    fn listen(&self, id: &str, event: &str, f: impl FnMut(web_sys::Event) + 'static) {
+        let Some(e) = element(id) else {
+            bevy::log::error!("the page has no #{id}");
+            return;
+        };
+        let f = Closure::<dyn FnMut(web_sys::Event)>::new(f);
+        let _ = e.add_event_listener_with_callback(event, f.as_ref().unchecked_ref());
+        // As long as the page.
+        f.forget();
+    }
+
+    pub fn next(&self) -> Option<T> {
+        self.rx.try_recv().ok()
+    }
 }

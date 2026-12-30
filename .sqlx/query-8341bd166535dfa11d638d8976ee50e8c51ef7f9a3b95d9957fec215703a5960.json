@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT i.image_id AS \"id!\" FROM box_items i\n           JOIN memory_boxes b ON b.id = i.box_id\n           WHERE b.id = $1 AND b.owner_id = $2 AND b.deleted_at IS NOT NULL\n             AND i.image_id IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "box_items",
+            "name": "image_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "8341bd166535dfa11d638d8976ee50e8c51ef7f9a3b95d9957fec215703a5960"
+}

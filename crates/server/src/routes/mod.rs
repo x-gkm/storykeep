@@ -10,6 +10,7 @@ pub mod connections;
 pub mod events;
 pub mod images;
 pub mod items;
+pub mod presence;
 pub mod static_files;
 pub mod users;
 
@@ -20,12 +21,13 @@ use serde::{Serialize, de::DeserializeOwned};
 use warp::{
     Filter, Rejection, Reply,
     filters::BoxedFilter,
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     reply::Response,
 };
 
 use crate::{
     error::{AppError, AppResult, handle_rejection, reject},
+    headers,
     state::AppState,
 };
 
@@ -96,6 +98,8 @@ fn api_routes(state: AppState) -> BoxedFilter<(Response,)> {
         .unify()
         .or(items::routes(state.clone()))
         .unify()
+        .or(presence::routes(state.clone()))
+        .unify()
         .or(images::routes(state.clone()))
         .unify()
         .or(events::routes(state))
@@ -130,13 +134,21 @@ pub fn app(state: AppState, client: Option<static_files::Client>) -> BoxedFilter
             "request"
         );
     });
-    match client {
-        Some(client) => api
-            .or(static_files::routes(client))
-            .unify()
-            .with(log)
-            .map(Reply::into_response)
-            .boxed(),
-        None => api.with(log).map(Reply::into_response).boxed(),
-    }
+    let policy = client
+        .as_ref()
+        .and_then(static_files::index_html)
+        .and_then(|page| HeaderValue::from_str(&headers::policy(&page)).ok());
+    let routes = match client {
+        Some(client) => api.or(static_files::routes(client)).unify().boxed(),
+        None => api,
+    };
+    routes
+        .with(log)
+        .map(Reply::into_response)
+        .and(warp::header::headers_cloned())
+        .map(move |mut r: Response, request: HeaderMap| {
+            headers::add(policy.as_ref(), &request, &mut r);
+            r
+        })
+        .boxed()
 }

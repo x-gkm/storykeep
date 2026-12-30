@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use storykeep_shared::{ApiError, ErrorCode};
 use warp::{
     Rejection, Reply,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     reject::{
         InvalidHeader, InvalidQuery, LengthRequired, MethodNotAllowed, MissingHeader,
         PayloadTooLarge, UnsupportedMediaType,
@@ -33,8 +33,18 @@ pub enum AppError {
     PayloadTooLarge,
     #[error("{0}")]
     UnsupportedMediaType(String),
+    /// Seconds until it is worth trying again.
+    #[error("too many attempts, try again in {}", wait(*.0))]
+    TooManyRequests(u64),
     #[error("internal server error")]
     Internal(#[from] anyhow::Error),
+}
+
+fn wait(secs: u64) -> String {
+    match secs {
+        0..=90 => format!("{secs} seconds"),
+        _ => format!("{} minutes", secs.div_ceil(60)),
+    }
 }
 
 impl warp::reject::Reject for AppError {}
@@ -74,6 +84,9 @@ impl AppError {
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 ErrorCode::UnsupportedMediaType,
             ),
+            AppError::TooManyRequests(_) => {
+                (StatusCode::TOO_MANY_REQUESTS, ErrorCode::TooManyRequests)
+            }
             AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal),
         }
     }
@@ -83,7 +96,12 @@ impl AppError {
         if let AppError::Internal(e) = self {
             tracing::error!(error = ?e, "internal error");
         }
-        error_response(status, code, self.to_string())
+        let mut resp = error_response(status, code, self.to_string());
+        if let AppError::TooManyRequests(secs) = self {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(*secs));
+        }
+        resp
     }
 }
 

@@ -8,6 +8,8 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 #[cfg(target_arch = "wasm32")]
+mod account;
+#[cfg(target_arch = "wasm32")]
 mod api;
 #[cfg(target_arch = "wasm32")]
 mod auth;
@@ -16,17 +18,26 @@ mod boxes;
 #[cfg(target_arch = "wasm32")]
 mod camera;
 #[cfg(target_arch = "wasm32")]
+mod capsule;
+#[cfg(target_arch = "wasm32")]
 mod contents;
 #[cfg(target_arch = "wasm32")]
-mod footprint;
+mod drafts;
 #[cfg(target_arch = "wasm32")]
 mod editor;
 #[cfg(target_arch = "wasm32")]
 mod images;
 #[cfg(target_arch = "wasm32")]
 mod items;
+#[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod lang;
+#[cfg(target_arch = "wasm32")]
+mod keys;
 #[cfg(target_arch = "wasm32")]
 mod live;
+#[cfg(target_arch = "wasm32")]
+mod map;
 #[cfg(target_arch = "wasm32")]
 mod model;
 #[cfg(target_arch = "wasm32")]
@@ -34,11 +45,17 @@ mod panels;
 #[cfg(target_arch = "wasm32")]
 mod people;
 #[cfg(target_arch = "wasm32")]
+mod presence;
+#[cfg(target_arch = "wasm32")]
+mod quality;
+#[cfg(target_arch = "wasm32")]
 mod scene;
 #[cfg(target_arch = "wasm32")]
 mod state;
 #[cfg(target_arch = "wasm32")]
 mod surfaces;
+#[cfg(target_arch = "wasm32")]
+mod textures;
 #[cfg(target_arch = "wasm32")]
 mod ui;
 #[cfg(target_arch = "wasm32")]
@@ -50,6 +67,7 @@ fn main() {
     use bevy::prelude::*;
 
     console_error_panic_hook::set_once();
+    web::restore_language();
 
     App::new()
         .add_plugins(
@@ -89,6 +107,13 @@ fn main() {
             model::ModelPlugin,
             panels::PanelsPlugin,
             people::PeoplePlugin,
+        ))
+        .add_plugins((
+            presence::PresencePlugin,
+            quality::QualityPlugin,
+            account::AccountPlugin,
+            drafts::DraftsPlugin,
+            keys::KeysPlugin,
         ))
         .run();
 }

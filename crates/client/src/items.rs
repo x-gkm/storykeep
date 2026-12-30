@@ -2,12 +2,15 @@
 //! straightening the item picked up inside the box (the items themselves are 3D cards,
 //! see `contents.rs`).
 
+use std::collections::{HashMap, HashSet};
+
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy_egui::{EguiContext, egui};
+use bevy_egui::{EguiContext, EguiTextureHandle, EguiUserTextures, egui};
+use chrono::{DateTime, Utc};
 use storykeep_shared::{
-    BoxItem, BoxRole, CreateItemRequest, ItemContent, ItemSurface, ItemTransform, MemoryBox,
-    ServerEvent, limits,
+    BoxItem, CreateItemRequest, ImageUsage, ItemContent, ItemSurface, ItemTransform, MemoryBox,
+    ServerEvent, TrashedItem, UpdateItemRequest, limits,
 };
 use uuid::Uuid;
 
@@ -21,19 +24,45 @@ use crate::contents::{Grab, ItemFocus, PlaceItem, ShutLid};
 use crate::camera::apply_camera;
 use crate::editor::CardsBeside;
 use crate::images::ImageCache;
+use crate::capsule::{self, When};
+use crate::drafts::{self, Drafts, EditedItem};
+use crate::lang::{t, tf};
+use crate::map::{self, Picker};
 use crate::panels::{PanelContext, PanelKind, PanelPass, Panels, card, panel_ctx, scroll_area};
-use crate::state::{AppState, OpenBox, Room, Selection, Session, Toasts};
-use crate::ui::{field_label, muted, palette, primary_button, short_date, title};
+use crate::state::{AppState, arrived, OpenBox, Room, Selection, Session, Toasts, Undo};
+use crate::ui::{field_label, kept_for, muted, purge_button, palette, primary_button, short_date, title};
 
 /// Most room a note's text takes on the item card (points): the card doesn't scroll,
 /// the text does when it is longer.
 const NOTE_TEXT_HEIGHT: f32 = 260.0;
+/// Tallest a photo is shown on the item card (points).
+const PHOTO_HEIGHT: f32 = 260.0;
 
 struct EditDraft {
     item_id: Uuid,
     title: String,
     body: String,
     caption: String,
+    /// `updated_at` of the item this edit started from: if it isn't the item's any more,
+    /// somebody else changed it meanwhile.
+    base: DateTime<Utc>,
+}
+
+impl EditDraft {
+    fn of(item: &BoxItem) -> Self {
+        let (title, body, caption) = match &item.content {
+            ItemContent::Note { title, body } => (title.clone(), body.clone(), String::new()),
+            ItemContent::Image { caption, .. } => (String::new(), String::new(), caption.clone()),
+            ItemContent::Place { name, .. } => (name.clone(), String::new(), String::new()),
+        };
+        Self {
+            item_id: item.id,
+            title,
+            body,
+            caption,
+            base: item.updated_at,
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -42,10 +71,30 @@ pub struct ItemsState {
     new_body: String,
     image_caption: String,
     /// Box an image is currently being uploaded into.
-    uploading: Option<Uuid>,
+    uploading: HashMap<Uuid, u32>,
+    /// Photos put into boxes so far: each lands a little further round.
+    dropped: usize,
     adding_note: bool,
     editing: Option<EditDraft>,
     confirm_delete: Option<Uuid>,
+    /// The comment being written, and the item it is for.
+    comment: (Option<Uuid>, String),
+    commenting: bool,
+    /// An edit is on its way.
+    saving: bool,
+    /// Items the server was asked to delete.
+    deleting: HashSet<Uuid>,
+    /// How much my photos take up.
+    usage: Option<ImageUsage>,
+    /// Asked whether to delete this for good.
+    confirm_purge: Option<Uuid>,
+    /// Sealing the new note as a letter, and until when.
+    seal_note: bool,
+    letter: When,
+    /// Marking a place, instead of the forms for notes and photos.
+    map: Option<Picker>,
+    /// The box whose deleted items are listed, and those once loaded.
+    trash: Option<(Uuid, Option<Vec<TrashedItem>>)>,
 }
 
 /// Everything the item UI needs, bundled so the card system stays small.
@@ -53,6 +102,7 @@ pub struct ItemsState {
 pub struct ItemsUi<'w> {
     state: ResMut<'w, ItemsState>,
     cache: ResMut<'w, ImageCache>,
+    textures: ResMut<'w, EguiUserTextures>,
     api: Res<'w, Api>,
     session: Res<'w, Session>,
     toasts: ResMut<'w, Toasts>,
@@ -67,6 +117,8 @@ impl Plugin for ItemsPlugin {
     fn build(&self, app: &mut App) {
         web::listen_for_dropped_files();
         app.init_resource::<ItemsState>()
+            .add_systems(OnEnter(AppState::Room), take_up_draft)
+            .add_systems(Update, note_draft.run_if(in_state(AppState::Room)))
             .add_systems(OnEnter(AppState::Login), |mut s: ResMut<ItemsState>| {
                 *s = ItemsState::default();
             })
@@ -85,6 +137,37 @@ impl Plugin for ItemsPlugin {
             .add_systems(Update, drop_photos.before(handle_item_replies))
             .add_systems(PanelPass(PanelKind::Item), item_card);
     }
+}
+
+/// Goes on with what this user was writing when the page was closed or the session ended.
+fn take_up_draft(session: Res<Session>, mut state: ResMut<ItemsState>) {
+    let Some(draft) = drafts::recall(&session) else {
+        return;
+    };
+    state.new_title = draft.title;
+    state.new_body = draft.body;
+    state.editing = draft.edit.map(|e| EditDraft {
+        item_id: e.item_id,
+        title: e.title,
+        body: e.body,
+        caption: e.caption,
+        base: e.base,
+    });
+}
+
+fn note_draft(state: Res<ItemsState>, mut drafts: ResMut<Drafts>) {
+    if !state.is_changed() {
+        return;
+    }
+    drafts.now.title.clone_from(&state.new_title);
+    drafts.now.body.clone_from(&state.new_body);
+    drafts.now.edit = state.editing.as_ref().map(|e| EditedItem {
+        item_id: e.item_id,
+        title: e.title.clone(),
+        body: e.body.clone(),
+        caption: e.caption.clone(),
+        base: e.base,
+    });
 }
 
 /// Items added, changed, moved or taken out by somebody else (see `live`): into the
@@ -230,13 +313,18 @@ fn top_layer(open: &OpenBox, box_id: Uuid) -> u32 {
 
 /// Where a new item lands: near the middle, a little scattered, on top of the rest; on
 /// the lid while it is shut (see [`ShutLid`]), else inside.
-fn new_item_transform(open: &OpenBox, shut: &ShutLid, box_id: Uuid) -> ItemTransform {
+fn new_item_transform(
+    open: &OpenBox,
+    shut: &ShutLid,
+    box_id: Uuid,
+    more: usize,
+) -> ItemTransform {
     let items = open
         .detail_for(box_id)
         .map(|d| d.items.as_slice())
         .unwrap_or_default();
     let top = top_layer(open, box_id);
-    let n = items.len() as f32;
+    let n = (items.len() + more) as f32;
     // Golden-angle scatter so consecutive items don't land on top of each other.
     let a = n * 2.399_963;
     let r = 0.12 + 0.03 * (n % 5.0);
@@ -268,12 +356,17 @@ fn handle_item_replies(
         match reply {
             ApiReply::ItemCreated { box_id, result } => match result {
                 Ok(item) => {
+                    // The live event may have brought it already.
+                    let mut known = false;
                     if let Some(detail) =
                         open.detail.as_mut().filter(|d| d.memory_box.id == *box_id)
                     {
-                        detail.items.push(item.clone());
+                        known = detail.items.iter().any(|i| i.id == item.id);
+                        if !known {
+                            detail.items.push(item.clone());
+                        }
                     }
-                    if let Some(b) = room.get_mut(*box_id) {
+                    if !known && let Some(b) = room.get_mut(*box_id) {
                         b.item_count += 1;
                     }
                     focus.selected = Some(item.id);
@@ -282,22 +375,60 @@ fn handle_item_replies(
                             state.adding_note = false;
                             state.new_title.clear();
                             state.new_body.clear();
-                            toasts.info("Note tucked into the box");
+                            state.seal_note = false;
+                            toasts.info(if item.is_sealed() {
+                                t("The letter is sealed")
+                            } else {
+                                t("Note tucked into the box")
+                            });
+                        }
+                        ItemContent::Place { .. } => {
+                            state.map = None;
+                            toasts.info(t("Place marked"));
                         }
                         ItemContent::Image { .. } => {
                             state.image_caption.clear();
-                            toasts.info("Photo added");
+                            toasts.info(t("Photo added"));
                         }
                     }
                 }
                 Err(e) => {
                     state.adding_note = false;
-                    toasts.error(format!("Could not add it: {e}"));
+                    if let Some(map) = &mut state.map {
+                        map.adding = false;
+                    }
+                    toasts.error(tf("Could not add it: {}", &[e]));
                 }
             },
-            ApiReply::ItemUpdated { box_id, result } | ApiReply::ItemPlaced { box_id, result } => {
+            ApiReply::ItemMoved {
+                box_id,
+                item_id,
+                result,
+            } => {
+                arrived(&mut open.moving, *item_id);
+                if let Err(e) = result {
+                    toasts.error(tf("Could not save the change: {}", &[e]));
+                    // Back to where it really is, unless it is being moved again.
+                    if open.id == Some(*box_id) && !open.moving.contains_key(item_id) {
+                        api.load_box(*box_id);
+                    }
+                }
+            }
+            ApiReply::ItemUpdated { box_id, result }
+            | ApiReply::ItemPlaced { box_id, result }
+            | ApiReply::ItemCommented { box_id, result } => {
+                let commented = matches!(reply, ApiReply::ItemCommented { .. });
+                if commented {
+                    state.commenting = false;
+                }
+                if matches!(reply, ApiReply::ItemUpdated { .. }) {
+                    state.saving = false;
+                }
                 match result {
                     Ok(item) => {
+                        if commented && state.comment.0 == Some(item.id) {
+                            state.comment.1.clear();
+                        }
                         if let Some(detail) =
                             open.detail.as_mut().filter(|d| d.memory_box.id == *box_id)
                             && let Some(slot) = detail.items.iter_mut().find(|i| i.id == item.id)
@@ -308,18 +439,28 @@ fn handle_item_replies(
                             *slot = item.clone();
                             slot.transform = transform;
                         }
-                        if state.editing.as_ref().is_some_and(|e| e.item_id == item.id) {
+                        // Moving it leaves an edit going on.
+                        if matches!(reply, ApiReply::ItemUpdated { .. })
+                            && state.editing.as_ref().is_some_and(|e| e.item_id == item.id)
+                        {
                             state.editing = None;
                         }
                     }
-                    Err(e) => toasts.error(format!("Could not save the change: {e}")),
+                    Err(e) => {
+                        toasts.error(tf("Could not save the change: {}", &[e]));
+                        // Not allowed any more, gone, or changed by somebody else: show
+                        // what is really there (an edit going on stays open).
+                        if matches!(e.status, 403 | 404 | 409) && open.id == Some(*box_id) {
+                            api.load_box(*box_id);
+                        }
+                    }
                 }
             }
             ApiReply::ItemDeleted {
                 box_id,
                 item_id,
                 result,
-            } => match result {
+            } => { state.deleting.remove(item_id); match result {
                 Ok(()) => {
                     if let Some(detail) =
                         open.detail.as_mut().filter(|d| d.memory_box.id == *box_id)
@@ -332,26 +473,101 @@ fn handle_item_replies(
                     if focus.selected == Some(*item_id) {
                         focus.selected = None;
                     }
+                    toasts.deleted(
+                        t("Taken out of the box"),
+                        Undo::Item {
+                            box_id: *box_id,
+                            item_id: *item_id,
+                        },
+                    );
+                    if state.trash.as_ref().is_some_and(|(b, _)| b == box_id) {
+                        api.load_box_trash(*box_id);
+                    }
                 }
-                Err(e) => toasts.error(format!("Could not delete it: {e}")),
+                Err(e) => toasts.error(tf("Could not delete it: {}", &[e])),
+            } },
+            ApiReply::ItemRestored { box_id, result } => match result {
+                Ok(item) => {
+                    let mut known = false;
+                    if let Some(detail) =
+                        open.detail.as_mut().filter(|d| d.memory_box.id == *box_id)
+                    {
+                        known = detail.items.iter().any(|i| i.id == item.id);
+                        if !known {
+                            detail.items.push(item.clone());
+                            detail.items.sort_by_key(|i| (i.created_at, i.id));
+                        }
+                    }
+                    if !known && let Some(b) = room.get_mut(*box_id) {
+                        b.item_count += 1;
+                    }
+                    if let Some((b, Some(items))) = &mut state.trash
+                        && b == box_id
+                    {
+                        items.retain(|t| t.item.id != item.id);
+                    }
+                    toasts.info(t("Back in the box"));
+                }
+                Err(e) => toasts.error(tf("Could not put it back: {}", &[e])),
             },
-            ApiReply::UploadStarted { box_id } => state.uploading = Some(*box_id),
+            ApiReply::BoxTrash { box_id, result } => {
+                if state.trash.as_ref().is_some_and(|(b, _)| b == box_id) {
+                    match result {
+                        Ok(items) => state.trash = Some((*box_id, Some(items.clone()))),
+                        Err(e) => {
+                            state.trash = None;
+                            toasts.error(tf("Could not load it: {}", &[e]));
+                        }
+                    }
+                }
+            }
+            ApiReply::ImageUsage(Ok(usage)) => state.usage = Some(*usage),
+            ApiReply::Purged { box_id, result } => {
+                match result {
+                    Ok(()) => toasts.info(t("Deleted for good")),
+                    Err(e) => toasts.error(tf("Could not delete it: {}", &[e])),
+                }
+                api.load_usage();
+                if let Some(id) = box_id
+                    && state.trash.as_ref().is_some_and(|(b, _)| b == id)
+                {
+                    api.load_box_trash(*id);
+                }
+            }
+            ApiReply::PlacesFound(result) => {
+                if let Some(map) = &mut state.map {
+                    map.found(result);
+                }
+            }
+            ApiReply::Located(result) => {
+                if let Some(map) = &mut state.map {
+                    map.located(result);
+                }
+            }
+            ApiReply::UploadStarted { box_id } => *state.uploading.entry(*box_id).or_default() += 1,
             ApiReply::ImageUploaded {
                 box_id,
                 caption,
                 result,
             } => {
-                state.uploading = None;
+                arrived(&mut state.uploading, *box_id);
+                state.dropped += 1;
+                api.load_usage();
                 match result {
                     Ok(info) => api.create_item(
                         *box_id,
                         &CreateItemRequest::Image {
                             image_id: info.id,
                             caption: caption.clone(),
-                            transform: Some(new_item_transform(&open, &shut, *box_id)),
+                            transform: Some(new_item_transform(
+                                &open,
+                                &shut,
+                                *box_id,
+                                state.dropped,
+                            )),
                         },
                     ),
-                    Err(e) => toasts.error(format!("Upload failed: {e}")),
+                    Err(e) => toasts.error(tf("Upload failed: {}", &[e])),
                 }
             }
             _ => {}
@@ -378,7 +594,7 @@ fn drop_photos(
         return;
     }
     if *state.get() != AppState::Room {
-        toasts.error("Log in first, then drop pictures onto a box");
+        toasts.error(t("Log in first, then drop pictures onto a box"));
         return;
     }
     // The box a mesh belongs to.
@@ -405,9 +621,17 @@ fn drop_photos(
             .or(selection.selected)
             .filter(|id| room.get(*id).is_some())
         else {
-            toasts.error("Drop pictures onto a box");
+            toasts.error(t("Drop pictures onto a box"));
             continue;
         };
+        if room.get(box_id).is_some_and(|b| !b.role.can_add()) {
+            toasts.error(t("You can only look at this box"));
+            continue;
+        }
+        if room.get(box_id).is_some_and(|b| b.is_sealed()) {
+            toasts.error(t("This time capsule is sealed"));
+            continue;
+        }
         selection.selected = Some(box_id);
         for file in drop.files {
             api.upload_image(box_id, file, String::new());
@@ -416,7 +640,8 @@ fn drop_photos(
 }
 
 fn can_edit(b: &MemoryBox, item: &BoxItem, session: &Session) -> bool {
-    b.role == BoxRole::Owner || session.my_id() == Some(item.author.id)
+    b.role
+        .can_edit_item(session.my_id() == Some(item.author.id))
 }
 
 /// The item picked up in the box: who added it, editing, deleting, straightening.
@@ -432,15 +657,17 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
     ui.vertical(|ui| {
         ui.set_width(ui.available_width());
         let kind = match &item.content {
-            ItemContent::Note { .. } => "Note",
-            ItemContent::Image { .. } => "Photo",
+            ItemContent::Note { .. } if item.is_sealed() => t("Sealed letter"),
+            ItemContent::Note { .. } => t("Note in hand"),
+            ItemContent::Place { .. } => t("Place in hand"),
+            ItemContent::Image { .. } => t("Photo in hand"),
         };
         ui.horizontal(|ui| {
-            title(ui, &format!("{kind} in hand"));
+            title(ui, kind);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if ui
                     .add(egui::Button::new("\u{00d7}").frame(false))
-                    .on_hover_text("Put it down")
+                    .on_hover_text(t("Put it down"))
                     .clicked()
                 {
                     p.focus.selected = None;
@@ -460,7 +687,7 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
             .editing
             .as_ref()
             .is_some_and(|e| e.item_id == item.id);
-        if editing {
+        if editing && can_edit(b, &item, &p.session) {
             edit_item_ui(ui, b, &item, p);
             return;
         }
@@ -469,6 +696,11 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
                 if !title.is_empty() {
                     ui.label(egui::RichText::new(title).strong());
                 }
+                if let Some(seal) = item.seal.filter(|s| s.is_shut())
+                    && capsule::shut_ui(ui, &seal, b.role.can_add(), "Break the seal")
+                {
+                    p.api.open_letter(b.id, item.id);
+                }
                 if !body.is_empty() {
                     // The card itself doesn't scroll: a long note's text does.
                     scroll_area(ui, ("note-body", item.id), NOTE_TEXT_HEIGHT, |ui| {
@@ -476,27 +708,61 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
                     });
                 }
             }
-            ItemContent::Image { caption, .. } => {
+            ItemContent::Place { name, lat, lon } => {
+                ui.label(egui::RichText::new(name).strong());
+                if let Some(ready) = p.cache.ready(map::place_key(*lat, *lon)) {
+                    let id = p
+                        .textures
+                        .add_image(EguiTextureHandle::Weak(ready.bevy.id()));
+                    let width = ui.available_width();
+                    ui.add(
+                        egui::Image::new((id, egui::vec2(width, width * 0.75))).corner_radius(4),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.label(muted(format!("{lat:.5}, {lon:.5}")).small());
+                    if ui.small_button(t("Open in Yandex Maps")).clicked() {
+                        web::open_elsewhere(&map::yandex_url(*lat, *lon));
+                    }
+                });
+            }
+            ItemContent::Image { image, caption } => {
+                if let Some(ready) = p.cache.ready(image.id) {
+                    let [w, h] = ready.size.map(|s| s.max(1) as f32);
+                    let id = p
+                        .textures
+                        .add_image(EguiTextureHandle::Weak(ready.bevy.id()));
+                    let width = ui.available_width().min(PHOTO_HEIGHT * w / h);
+                    ui.add(
+                        egui::Image::new((id, egui::vec2(width, width * h / w)))
+                            .corner_radius(4),
+                    );
+                }
                 if !caption.is_empty() {
                     ui.label(egui::RichText::new(caption).italics());
                 }
             }
         }
+        reactions_ui(ui, b, &item, p);
+        // Only looking: nothing to move or change.
+        if !b.role.can_add() {
+            return;
+        }
         ui.add_space(4.0);
         // Faces that are hard to drag onto (the lid's top faces away while the box
         // is open) can be picked here too.
-        let t = item.transform.unwrap_or_default();
+        let now = item.transform.unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label(muted("Put it").small());
-            let mut surface = t.surface;
+            ui.label(muted(t("Put it")).small());
+            let mut surface = now.surface;
             egui::ComboBox::from_id_salt(("surface", item.id))
-                .selected_text(surface.label())
+                .selected_text(t(surface.label()))
                 .show_ui(ui, |ui| {
                     for s in ItemSurface::ALL {
-                        ui.selectable_value(&mut surface, s, s.label());
+                        ui.selectable_value(&mut surface, s, t(s.label()));
                     }
                 });
-            if surface != t.surface {
+            if surface != now.surface {
                 p.place.write(PlaceItem {
                     box_id: b.id,
                     item_id: item.id,
@@ -506,73 +772,261 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
                         x: 0.0,
                         y: 0.0,
                         layer: (top_layer(open, b.id) + 1).min(ItemTransform::MAX_LAYER),
-                        ..t
+                        ..now
                     },
                 });
             }
         });
         ui.horizontal_wrapped(|ui| {
             if ui
-                .small_button("Straighten")
-                .on_hover_text("Turn it square to the box")
+                .small_button(t("Straighten"))
+                .on_hover_text(t("Turn it square to the box"))
                 .clicked()
             {
                 p.place.write(PlaceItem {
                     box_id: b.id,
                     item_id: item.id,
-                    transform: ItemTransform { rotation: 0.0, ..t },
+                    transform: ItemTransform { rotation: 0.0, ..now },
                 });
             }
-            if ui.small_button("Normal size").clicked() {
+            if ui.small_button(t("Normal size")).clicked() {
                 p.place.write(PlaceItem {
                     box_id: b.id,
                     item_id: item.id,
-                    transform: ItemTransform { scale: 1.0, ..t },
+                    transform: ItemTransform { scale: 1.0, ..now },
                 });
             }
             if !can_edit(b, &item, &p.session) {
                 return;
             }
-            if ui.small_button("Edit").clicked() {
-                p.state.editing = Some(match &item.content {
-                    ItemContent::Note { title, body } => EditDraft {
-                        item_id: item.id,
-                        title: title.clone(),
-                        body: body.clone(),
-                        caption: String::new(),
-                    },
-                    ItemContent::Image { caption, .. } => EditDraft {
-                        item_id: item.id,
-                        title: String::new(),
-                        body: String::new(),
-                        caption: caption.clone(),
-                    },
-                });
+            if !item.is_sealed() && ui.small_button(t("Edit")).clicked() {
+                p.state.editing = Some(EditDraft::of(&item));
             }
             if p.state.confirm_delete == Some(item.id) {
                 if ui
-                    .small_button(egui::RichText::new("Yes, delete").color(palette::ERROR))
+                    .small_button(egui::RichText::new(t("Yes, delete")).color(palette::ERROR))
                     .clicked()
                 {
                     p.api.delete_item(b.id, item.id);
+                    p.state.deleting.insert(item.id);
                     p.state.confirm_delete = None;
                 }
-                if ui.small_button("No").clicked() {
+                if ui.small_button(t("No")).clicked() {
                     p.state.confirm_delete = None;
                 }
-            } else if ui.small_button("Delete").clicked() {
+            } else if ui
+                .add_enabled(
+                    !p.state.deleting.contains(&item.id),
+                    egui::Button::new(t("Delete")).small(),
+                )
+                .clicked()
+            {
                 p.state.confirm_delete = Some(item.id);
             }
         });
         ui.label(
-            muted(
+            muted(t(
                 "Drag it to move it, onto a wall too \u{00b7} drag it up past the open lid \
                  to put it on top (the lid shuts), off the lid's front to put it back \
-                 inside \u{00b7} drag the brass knob to turn and resize",
-            )
+                 inside \u{00b7} drag the brass knob to turn and resize"
+            ))
             .small(),
         );
     });
+}
+
+/// Most room the comments on an item take on its card before they scroll (points).
+const COMMENTS_HEIGHT: f32 = 130.0;
+
+/// Hearts and comments of the item in hand.
+fn reactions_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsUi) {
+    let me = p.session.my_id();
+    let mine = item.hearts.iter().any(|u| Some(u.id) == me);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let r = heart_button(ui, mine, item.hearts.len());
+        if r.clicked() {
+            p.api.heart_item(b.id, item.id, !mine);
+        }
+        if !item.hearts.is_empty() {
+            let names: Vec<&str> = item.hearts.iter().map(|u| u.display_name.as_str()).collect();
+            ui.add(egui::Label::new(muted(names.join(", ")).small()).truncate());
+        }
+    });
+    if !item.comments.is_empty() {
+        scroll_area(ui, ("comments", item.id), COMMENTS_HEIGHT, |ui| {
+            for c in &item.comments {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(&c.author.display_name).small().strong());
+                    ui.label(egui::RichText::new(&c.body).small());
+                    if (Some(c.author.id) == me || b.role.can_edit())
+                        && ui
+                            .add(egui::Button::new(muted("\u{00d7}").small()).frame(false))
+                            .on_hover_text(t("Delete this comment"))
+                            .clicked()
+                    {
+                        p.api.delete_comment(b.id, item.id, c.id);
+                    }
+                });
+            }
+        });
+    }
+    if !b.role.can_add() {
+        return;
+    }
+    let s = &mut *p.state;
+    if s.comment.0 != Some(item.id) {
+        s.comment = (Some(item.id), String::new());
+    }
+    let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(
+        row,
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let ready = !s.commenting && !s.comment.1.trim().is_empty();
+            let mut send = ui
+                .add_enabled(ready, egui::Button::new(t("Send")).small())
+                .clicked();
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut s.comment.1)
+                    .hint_text(t("Write a comment"))
+                    .char_limit(limits::COMMENT_MAX)
+                    .desired_width(ui.available_width()),
+            );
+            send |= ready && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if send {
+                s.commenting = true;
+                p.api
+                    .comment_item(b.id, item.id, s.comment.1.trim().to_owned());
+            }
+        },
+    );
+}
+
+/// A heart (drawn, without the very tip of its notch: none of the fonts has one) and how many there are; filled if mine is
+/// among them.
+fn heart_button(ui: &mut egui::Ui, mine: bool, count: usize) -> egui::Response {
+    let text = if count == 0 {
+        String::new()
+    } else {
+        count.to_string()
+    };
+    let galley = ui.painter().layout_no_wrap(
+        text,
+        egui::FontId::proportional(13.0),
+        palette::INK,
+    );
+    let size = egui::vec2(24.0 + galley.size().x, 22.0);
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
+    let center = egui::pos2(rect.left() + 10.0, rect.center().y);
+    let k = if r.hovered() { 0.56 } else { 0.5 };
+    let outline: Vec<egui::Pos2> = (1..40)
+        .map(|i| {
+            let a = i as f32 / 40.0 * std::f32::consts::TAU;
+            let x = 16.0 * a.sin().powi(3);
+            let y = 13.0 * a.cos() - 5.0 * (2.0 * a).cos() - 2.0 * (3.0 * a).cos() - (4.0 * a).cos();
+            center + egui::vec2(x, -y) * k
+        })
+        .collect();
+    if mine {
+        // Not convex: two halves are close enough to it.
+        for side in [-1.0, 1.0] {
+            let half: Vec<egui::Pos2> = outline
+                .iter()
+                .copied()
+                .filter(|p| (p.x - center.x) * side >= -0.01)
+                .collect();
+            ui.painter().add(egui::Shape::convex_polygon(
+                half,
+                palette::ACCENT,
+                egui::Stroke::NONE,
+            ));
+        }
+    }
+    ui.painter().add(egui::Shape::closed_line(
+        outline,
+        egui::Stroke::new(1.4, palette::ACCENT),
+    ));
+    ui.painter().galley(
+        egui::pos2(rect.left() + 22.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        palette::INK,
+    );
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if mine {
+            t("Take your heart back")
+        } else {
+            t("Give it a heart")
+        })
+}
+
+/// What was taken out of the box lately, to put back.
+fn trash_ui(ui: &mut egui::Ui, b: &MemoryBox, p: &mut ItemsUi) {
+    ui.add_space(6.0);
+    let shown = p.state.trash.as_ref().is_some_and(|(id, _)| *id == b.id);
+    let label = if shown {
+        t("Hide recently deleted")
+    } else {
+        t("Recently deleted")
+    };
+    if ui
+        .add(egui::Button::new(muted(label).small()).frame(false))
+        .clicked()
+    {
+        p.state.trash = (!shown).then_some((b.id, None));
+        if !shown {
+            p.api.load_box_trash(b.id);
+        }
+        return;
+    }
+    let ItemsState {
+        trash,
+        confirm_purge,
+        ..
+    } = &mut *p.state;
+    let Some((id, items)) = trash else {
+        return;
+    };
+    if *id != b.id {
+        return;
+    }
+    let Some(items) = items else {
+        ui.spinner();
+        return;
+    };
+    if items.is_empty() {
+        ui.label(muted(t("Nothing was deleted here")).small());
+        return;
+    }
+    scroll_area(ui, ("trash", b.id), COMMENTS_HEIGHT, |ui| {
+        for gone in items {
+            let name = match &gone.item.content {
+                ItemContent::Note { title, body } if title.is_empty() => body.trim(),
+                ItemContent::Note { title, .. } => title,
+                ItemContent::Place { name, .. } => name,
+                ItemContent::Image { caption, .. } if caption.is_empty() => t("Photo"),
+                ItemContent::Image { caption, .. } => caption,
+            };
+            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(
+                row,
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if purge_button(ui, confirm_purge, gone.item.id) {
+                        p.api.purge_item(b.id, gone.item.id);
+                    }
+                    if ui.small_button(t("Put back")).clicked() {
+                        p.api.restore_item(b.id, gone.item.id);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(name.lines().next().unwrap_or_default()).truncate())
+                            .on_hover_text(tf("Deleted on {}", &[&short_date(&gone.deleted_at)]));
+                    });
+                },
+            );
+        }
+    });
+    ui.label(muted(kept_for()).small());
 }
 
 fn edit_item_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsUi) {
@@ -584,7 +1038,7 @@ fn edit_item_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsU
         ItemContent::Note { .. } => {
             ui.add(
                 egui::TextEdit::singleline(&mut draft.title)
-                    .hint_text("Title")
+                    .hint_text(t("Title"))
                     .char_limit(limits::NOTE_TITLE_MAX)
                     .desired_width(f32::INFINITY),
             );
@@ -603,74 +1057,164 @@ fn edit_item_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsU
                 ));
             }
         }
+        ItemContent::Place { .. } => {
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.title)
+                    .hint_text(t("Name of the place"))
+                    .char_limit(limits::NOTE_TITLE_MAX)
+                    .desired_width(f32::INFINITY),
+            );
+            if !draft.title.trim().is_empty() {
+                save = Some(UpdateItemRequest {
+                    title: Some(draft.title.trim().to_owned()),
+                    ..default()
+                });
+            }
+        }
         ItemContent::Image { .. } => {
             ui.add(
                 egui::TextEdit::singleline(&mut draft.caption)
-                    .hint_text("Caption")
+                    .hint_text(t("Caption"))
                     .char_limit(limits::CAPTION_MAX)
                     .desired_width(f32::INFINITY),
             );
             save = Some(api::caption_update(draft.caption.trim().to_owned()));
         }
     }
+    let mut base = draft.base;
+    let conflict = base != item.updated_at;
+    if conflict {
+        ui.colored_label(
+            palette::ERROR,
+            t("Somebody else changed this while you were writing. It now says:"),
+        );
+        let theirs = match &item.content {
+            ItemContent::Note { title, body } => format!("{title}\n{body}"),
+            ItemContent::Image { caption, .. } => caption.clone(),
+            ItemContent::Place { name, .. } => name.clone(),
+        };
+        scroll_area(ui, ("note-theirs", item.id), 100.0, |ui| {
+            ui.label(egui::RichText::new(theirs.trim()).italics());
+        });
+    }
     ui.horizontal(|ui| {
+        let label = if conflict {
+            t("Save mine instead")
+        } else {
+            t("Save")
+        };
         if ui
-            .add_enabled(save.is_some(), primary_button("Save"))
+            .add_enabled(save.is_some() && !p.state.saving, primary_button(label))
             .clicked()
-            && let Some(req) = save
+            && let Some(mut req) = save
         {
+            // Having seen their version, mine may replace that one (but no later one).
+            if conflict {
+                base = item.updated_at;
+            }
+            req.base_updated_at = Some(base);
             p.api.update_item(b.id, item.id, &req);
+            p.state.saving = true;
         }
-        if ui.button("Cancel").clicked() {
+        let cancel = if conflict {
+            t("Keep theirs")
+        } else {
+            t("Cancel")
+        };
+        if ui.button(cancel).clicked() {
             p.state.editing = None;
         }
     });
 }
 
-/// The "Add" tab: a note or a photo.
+/// The "Add" tab: a note or a photo (for whoever may only look: just that).
 pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi) {
     if open.id != Some(b.id) || open.loading {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(muted("Opening the box\u{2026}"));
+            ui.label(muted(t("Opening the box\u{2026}")));
         });
         return;
     }
     if let Some(err) = &open.error {
         ui.colored_label(palette::ERROR, err);
-        if ui.button("Try again").clicked() {
+        if ui.button(t("Try again")).clicked() {
             p.api.load_box(b.id);
         }
         return;
     }
-    if open.detail_for(b.id).is_some_and(|d| d.items.is_empty()) {
-        ui.label(muted(
-            "This box is still empty. Tuck a note or a photo inside!",
-        ));
+    // Keep the image cache warm for photos in the box (the 3D cards show them).
+    if let Some(detail) = open.detail_for(b.id) {
+        for item in &detail.items {
+            if let ItemContent::Image { image, .. } = &item.content {
+                ImageCache::load(&mut p.cache, image);
+            }
+        }
+    }
+    let empty = open.detail_for(b.id).is_some_and(|d| d.items.is_empty());
+    if !b.role.can_add() {
+        ui.label(muted(if empty {
+            t("This box is still empty.")
+        } else {
+            t("You can look at everything in this box. Click a note or a photo to pick it up.")
+        }));
+        return;
+    }
+    if empty {
+        ui.label(muted(t(
+            "This box is still empty. Tuck a note or a photo inside!"
+        )));
         ui.add_space(4.0);
     }
 
-    field_label(ui, "Write a note");
+    if p.state.map.is_some() {
+        ui.horizontal(|ui| {
+            field_label(ui, t("Mark a place"));
+            if ui.small_button(t("Cancel")).clicked() {
+                p.state.map = None;
+            }
+        });
+        if let Some(map) = &mut p.state.map
+            && let Some((name, lat, lon)) = map.ui(ui, &mut p.cache, &mut p.textures, &p.api)
+        {
+            p.api.create_item(
+                b.id,
+                &CreateItemRequest::Place {
+                    name,
+                    lat,
+                    lon,
+                    transform: Some(new_item_transform(open, &p.shut, b.id, 0)),
+                },
+            );
+        }
+        return;
+    }
+
+    field_label(ui, t("Write a note"));
     let s = &mut *p.state;
     ui.add(
         egui::TextEdit::singleline(&mut s.new_title)
-            .hint_text("Title (optional)")
+            .hint_text(t("Title (optional)"))
             .char_limit(limits::NOTE_TITLE_MAX)
             .margin(egui::Margin::symmetric(8, 6))
             .desired_width(f32::INFINITY),
     );
     ui.add(
         egui::TextEdit::multiline(&mut s.new_body)
-            .hint_text("What memories are you keeping safe?")
+            .hint_text(t("What memories are you keeping safe?"))
             .char_limit(limits::NOTE_BODY_MAX)
             .desired_rows(3)
             .margin(egui::Margin::symmetric(8, 6))
             .desired_width(f32::INFINITY),
     );
-    let ready = (!s.new_body.trim().is_empty() || !s.new_title.trim().is_empty()) && !s.adding_note;
+    ui.checkbox(&mut s.seal_note, t("Seal it as a letter"));
+    let opens_at = s.seal_note.then(|| s.letter.ui(ui));
+    let ready = (!s.new_body.trim().is_empty() || !s.new_title.trim().is_empty())
+        && !s.adding_note
+        && opens_at != Some(None);
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(ready, primary_button("Tuck It In"))
+            .add_enabled(ready, primary_button(t("Tuck It In")))
             .clicked()
         {
             s.adding_note = true;
@@ -679,7 +1223,8 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
                 &CreateItemRequest::Note {
                     title: s.new_title.trim().to_owned(),
                     body: s.new_body.clone(),
-                    transform: Some(new_item_transform(open, &p.shut, b.id)),
+                    transform: Some(new_item_transform(open, &p.shut, b.id, 0)),
+                    opens_at: opens_at.flatten(),
                 },
             );
         }
@@ -689,38 +1234,51 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
     });
 
     ui.add_space(10.0);
-    field_label(ui, "Add a photo");
+    field_label(ui, t("Add a photo"));
     ui.add(
         egui::TextEdit::singleline(&mut p.state.image_caption)
-            .hint_text("Caption (optional)")
+            .hint_text(t("Caption (optional)"))
             .char_limit(limits::CAPTION_MAX)
             .margin(egui::Margin::symmetric(8, 6))
             .desired_width(f32::INFINITY),
     );
     ui.horizontal(|ui| {
-        let uploading = p.state.uploading == Some(b.id);
+        let uploading = p.state.uploading.get(&b.id).copied().unwrap_or(0);
         if ui
-            .add_enabled(!uploading, egui::Button::new("Upload Photo\u{2026}"))
-            .on_hover_text("PNG, JPEG, WebP or GIF, up to 10 MiB")
+            .add_enabled(uploading == 0, egui::Button::new(t("Upload Photo\u{2026}")))
+            .on_hover_text(t("PNG, JPEG, WebP or GIF. Large photos are made smaller."))
             .clicked()
             && let Err(e) = p
                 .api
                 .pick_and_upload_image(b.id, p.state.image_caption.trim().to_owned())
         {
             p.toasts
-                .error(format!("Could not open the file picker: {e}"));
+                .error(tf("Could not open the file picker: {}", &[&e]));
         }
-        if uploading {
+        if uploading > 0 {
             ui.spinner();
-            ui.label(muted("uploading\u{2026}"));
+            ui.label(muted(tf("uploading {}\u{2026}", &[&uploading])));
+        }
+        if ui.button(t("Mark a place\u{2026}")).clicked() {
+            p.state.map = Some(Picker::default());
         }
     });
-    // Keep the image cache warm for photos in the box (the 3D cards show them).
-    if let Some(detail) = open.detail_for(b.id) {
-        for item in &detail.items {
-            if let ItemContent::Image { image, .. } = &item.content {
-                ImageCache::load(&mut p.cache, image, &p.api);
-            }
-        }
+    if let Some(u) = p.state.usage {
+        let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        let text = tf(
+            "Your photos: {} of {} MB",
+            &[
+                &format!("{:.1}", mb(u.used)),
+                &format!("{:.0}", mb(u.limit)),
+            ],
+        );
+        // Nearly full: said louder.
+        let text = if u.used * 10 > u.limit * 9 {
+            egui::RichText::new(text).color(palette::ERROR)
+        } else {
+            muted(text)
+        };
+        ui.label(text.small());
     }
+    trash_ui(ui, b, p);
 }

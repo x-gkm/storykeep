@@ -12,10 +12,18 @@ use bevy_egui::{
     PrimaryEguiContext, egui,
 };
 
-use crate::api::Api;
+use storykeep_shared::{BoxRole, TrashedBox};
+use uuid::Uuid;
+
+use crate::api::{Api, ApiReply};
 use crate::editor;
-use crate::panels::{PanelContext, Panels};
-use crate::state::{AppState, Room, Session, Toasts};
+use crate::lang::{self, Lang, t, tf};
+use crate::panels::{PanelContext, PanelKind, Panels};
+use crate::account::Account;
+use crate::auth::SessionCheck;
+use crate::presence::Presence;
+use crate::state::{AppState, Room, Selection, Session, Toast, Toasts, Undo};
+use crate::web;
 
 /// Screen-space drawing order within the primary egui pass.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,17 +38,14 @@ pub enum UiSet {
 /// Whether the pointer / keyboard is taken by the UI. 3D input ignores them then.
 ///
 /// Bare paper on a floating card doesn't take the pointer: clicks and drags there work
-/// the camera, and wheel scrolling no scroll area wants zooms it (see [`Self::scroll`]).
+/// the camera.
 #[derive(Resource, Default)]
 pub struct UiPointer {
     /// The pointer is on something interactive (a widget on a card, the menu, toasts).
     pub over_ui: bool,
-    /// The pointer is over a card at all: its wheel events go to the card's egui, and
-    /// reach the camera through [`Self::scroll`] only if nothing there scrolled.
-    pub over_panel: bool,
-    /// Wheel scrolling (egui points, up = positive) over the cards that nothing on
-    /// them used last frame.
-    pub scroll: f32,
+    /// The card the pointer is over, if any: the wheel (and a pinch) zooms it, not the
+    /// scene.
+    pub panel: Option<PanelKind>,
     pub wants_keyboard: bool,
 }
 
@@ -49,6 +54,31 @@ pub struct UiPointer {
 pub struct UiToggles {
     pub people_open: bool,
     menu_open: bool,
+    /// My deleted boxes, listed in the menu.
+    trash_open: bool,
+    trash: Option<Vec<TrashedBox>>,
+    /// The list of my boxes in the menu is folded away.
+    boxes_folded: bool,
+    /// Asked whether to delete this box for good.
+    confirm_purge: Option<Uuid>,
+}
+
+/// Puts another box on the table: whatever was open is shut.
+fn switch_box(room: &mut Room, selection: &mut Selection, id: Uuid) {
+    selection.selected = None;
+    selection.hovered = None;
+    room.put_on_table(id);
+}
+
+impl UiToggles {
+    pub fn toggle_menu(&mut self) {
+        self.menu_open = !self.menu_open;
+    }
+
+    /// False if it wasn't open.
+    pub fn close_menu(&mut self) -> bool {
+        std::mem::take(&mut self.menu_open)
+    }
 }
 
 pub struct UiPlugin;
@@ -69,10 +99,19 @@ impl Plugin for UiPlugin {
                 (UiSet::Background, UiSet::Overlay, UiSet::End).chain(),
             )
             .add_systems(PreUpdate, theme_new_contexts)
+            .add_systems(Update, hear_trash.run_if(in_state(AppState::Room)))
             .add_systems(
                 EguiPrimaryContextPass,
-                (logo_and_menu, toasts, boot_overlay).in_set(UiSet::Overlay),
+                (
+                    logo_and_menu,
+                    box_switcher.run_if(in_state(AppState::Room)),
+                    toasts,
+                    connection_badge.run_if(in_state(AppState::Room)),
+                    boot_overlay,
+                )
+                    .in_set(UiSet::Overlay),
             )
+            .add_systems(EguiPrimaryContextPass, vignette.before(UiSet::Background))
             .add_systems(EguiPrimaryContextPass, end_frame.in_set(UiSet::End))
             .add_systems(OnEnter(AppState::Login), |mut t: ResMut<UiToggles>| {
                 *t = UiToggles::default();
@@ -88,12 +127,14 @@ pub mod palette {
     pub const FIELD: Color32 = Color32::from_rgb(255, 252, 246);
     pub const FIELD_EDGE: Color32 = Color32::from_rgb(208, 192, 166);
     pub const INK: Color32 = Color32::from_rgb(52, 38, 30);
-    pub const MUTED: Color32 = Color32::from_rgb(128, 110, 92);
+    pub const MUTED: Color32 = Color32::from_rgb(105, 88, 72);
     /// Lacquer red of primary buttons.
     pub const ACCENT: Color32 = Color32::from_rgb(140, 38, 26);
     pub const ACCENT_TEXT: Color32 = Color32::from_rgb(252, 240, 226);
     pub const BRASS: Color32 = Color32::from_rgb(176, 136, 70);
     pub const ERROR: Color32 = Color32::from_rgb(168, 50, 31);
+    /// Name plates.
+    pub const LEATHER: Color32 = Color32::from_rgb(50, 25, 19);
     /// Logo on the dark tablecloth.
     pub const CREAM: Color32 = Color32::from_rgb(240, 228, 208);
 }
@@ -111,11 +152,11 @@ fn fonts() -> egui::FontDefinitions {
     use std::sync::Arc;
     let mut fonts = egui::FontDefinitions::default();
     for (name, bytes) in [
-        ("lato", &include_bytes!("../fonts/Lato-Regular.ttf")[..]),
-        ("kalam", &include_bytes!("../fonts/Kalam-Bold.ttf")[..]),
+        ("lato", &include_bytes!("../assets/fonts/Lato.ttf")[..]),
+        ("kalam", &include_bytes!("../assets/fonts/Kalam.ttf")[..]),
         (
             "great_vibes",
-            &include_bytes!("../fonts/GreatVibes-Regular.ttf")[..],
+            &include_bytes!("../assets/fonts/GreatVibes.ttf")[..],
         ),
     ] {
         fonts
@@ -198,7 +239,7 @@ pub fn apply_theme(ctx: &egui::Context) {
             ),
             (
                 TextStyle::Small,
-                FontId::new(11.5, FontFamily::Proportional),
+                FontId::new(12.5, FontFamily::Proportional),
             ),
             (
                 TextStyle::Monospace,
@@ -237,7 +278,7 @@ pub fn primary_button(text: &str) -> egui::Button<'static> {
 pub fn small_caps(ui: &mut egui::Ui, text: &str) {
     let mut job = egui::text::LayoutJob::default();
     job.append(
-        &text.to_uppercase(),
+        &lang::uppercase(text),
         0.0,
         egui::TextFormat {
             font_id: egui::FontId::proportional(11.0),
@@ -254,6 +295,60 @@ pub fn title(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).font(egui::FontId::new(27.0, heading_family())));
 }
 
+/// A title that can be changed: with a pencil, and true if either was clicked. A long name
+/// is cut off at `room`.
+pub fn rename_title(
+    ui: &mut egui::Ui,
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+    room: f32,
+) -> bool {
+    let font = egui::FontId::new(size, heading_family());
+    let galley = egui::WidgetText::from(egui::RichText::new(text).font(font).color(color))
+        .into_galley(ui, Some(egui::TextWrapMode::Truncate), room, egui::TextStyle::Heading);
+    let pencil = size * 0.62;
+    let wanted = egui::vec2(galley.size().x + 10.0 + pencil, galley.size().y);
+    let (rect, r) = ui.allocate_exact_size(wanted, egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    let line = if r.hovered() || r.has_focus() {
+        palette::BRASS
+    } else {
+        color.gamma_multiply(0.55)
+    };
+    let painter = ui.painter();
+    painter.galley(rect.min, galley, color);
+    // The pencil: its shaft slanting up to the right, and its tip.
+    let at = |x: f32, y: f32| {
+        egui::pos2(rect.right() - pencil, rect.center().y - pencil * 0.5)
+            + egui::vec2(x, y) * pencil
+    };
+    let stroke = egui::Stroke::new(1.4, line);
+    painter.add(egui::Shape::closed_line(
+        vec![at(0.18, 0.62), at(0.72, 0.08), at(0.92, 0.28), at(0.38, 0.82), at(0.08, 0.92)],
+        stroke,
+    ));
+    painter.line_segment([at(0.6, 0.2), at(0.8, 0.4)], stroke);
+    r.on_hover_cursor(egui::CursorIcon::Text)
+        .on_hover_text(t("Rename"))
+        .clicked()
+}
+
+/// A strip of dark leather edged with brass: what is written on the table itself.
+pub fn leather(radius: u8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette::LEATHER)
+        .stroke(egui::Stroke::new(1.2, palette::BRASS))
+        .corner_radius(radius)
+        .inner_margin(egui::Margin::symmetric(12, 4))
+        .shadow(egui::Shadow {
+            offset: [0, 3],
+            blur: 9,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(120),
+        })
+}
+
 /// Field label above an input.
 pub fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(13.0).color(palette::INK));
@@ -266,7 +361,29 @@ pub fn muted(text: impl Into<String>) -> egui::RichText {
 
 /// `"2026-01-31"` style date for item metadata.
 pub fn short_date(t: &chrono::DateTime<chrono::Utc>) -> String {
-    t.format("%Y-%m-%d").to_string()
+    let l = web::LocalTime::of(*t);
+    match lang::get() {
+        Lang::En => format!("{}-{:02}-{:02}", l.year, l.month, l.day),
+        Lang::Tr => format!("{:02}.{:02}.{}", l.day, l.month, l.year),
+    }
+}
+
+/// My deleted boxes, as the menu lists them.
+fn hear_trash(mut replies: MessageReader<ApiReply>, mut toggles: ResMut<UiToggles>, api: Res<Api>) {
+    for reply in replies.read() {
+        match reply {
+            ApiReply::Trash(Ok(boxes)) => toggles.trash = Some(boxes.clone()),
+            ApiReply::Trash(Err(_)) => toggles.trash_open = false,
+            ApiReply::BoxRestored(_)
+            | ApiReply::BoxDeleted { .. }
+            | ApiReply::Purged { box_id: None, .. }
+                if toggles.trash_open =>
+            {
+                api.load_trash()
+            }
+            _ => {}
+        }
+    }
 }
 
 fn end_frame(
@@ -278,13 +395,14 @@ fn end_frame(
         Has<PrimaryEguiContext>,
         Option<&PanelContext>,
     )>,
-    mut panels: ResMut<Panels>,
+    panels: Res<Panels>,
     mut pointer: ResMut<UiPointer>,
 ) {
     // One query for all contexts: `EguiContexts` would conflict with a second one.
     let mut primary = None;
     let mut panel_keyboard = false;
     let mut panel_captures = false;
+    let mut over_panel = None;
     for (entity, mut ctx, is_primary, panel) in &mut contexts {
         let ctx = ctx.get_mut();
         if is_primary {
@@ -297,10 +415,10 @@ fn end_frame(
         if let Some(PanelContext(kind)) = panel
             && hovered_panel.as_ref().is_some_and(|h| h.0 == entity)
         {
+            over_panel = Some(*kind);
             panel_captures = panels.captures_pointer(*kind);
         }
     }
-    let scroll = panels.take_leftover_scroll();
     let Some(ctx) = primary else {
         return;
     };
@@ -309,18 +427,15 @@ fn end_frame(
         ctx.layer_id_at(pos)
             .is_some_and(|l| l.order != egui::Order::Background)
     }) || ctx.egui_is_using_pointer();
-    let over_panel = hovered_panel.is_some();
-    let over_ui = over_screen_ui || (over_panel && panel_captures);
+    let over_ui = over_screen_ui || panel_captures;
     let wants_keyboard = ctx.egui_wants_keyboard_input() || panel_keyboard;
     let next = UiPointer {
         over_ui,
-        over_panel,
-        scroll,
+        panel: over_panel,
         wants_keyboard,
     };
     if pointer.over_ui != next.over_ui
-        || pointer.over_panel != next.over_panel
-        || pointer.scroll != next.scroll
+        || pointer.panel != next.panel
         || pointer.wants_keyboard != next.wants_keyboard
     {
         *pointer = next;
@@ -332,8 +447,11 @@ fn logo_and_menu(
     mut contexts: EguiContexts,
     state: Res<State<AppState>>,
     session: Res<Session>,
-    room: Res<Room>,
+    mut room: ResMut<Room>,
+    mut selection: ResMut<Selection>,
+    presence: Res<Presence>,
     mut toggles: ResMut<UiToggles>,
+    mut account: ResMut<Account>,
     api: Res<Api>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -352,7 +470,7 @@ fn logo_and_menu(
             }
             let mut job = egui::text::LayoutJob::default();
             job.append(
-                "MENU",
+                t("MENU"),
                 0.0,
                 egui::TextFormat {
                     font_id: egui::FontId::proportional(12.0),
@@ -378,6 +496,14 @@ fn logo_and_menu(
             if menu.clicked() {
                 toggles.menu_open = !toggles.menu_open;
             }
+            if menu.has_focus() {
+                ui.painter().rect_stroke(
+                    hit.expand(4.0),
+                    3.0,
+                    egui::Stroke::new(1.5, palette::BRASS),
+                    egui::StrokeKind::Outside,
+                );
+            }
             if menu.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -399,7 +525,7 @@ fn logo_and_menu(
                 .show(ui, |ui| {
                     ui.set_min_width(170.0);
                     if let Some(me) = &session.me {
-                        small_caps(ui, &format!("Keeper {}", me.display_name));
+                        small_caps(ui, &tf("Keeper {}", &[&me.display_name]));
                         ui.add_space(2.0);
                     }
                     let item = |ui: &mut egui::Ui, text: &str| {
@@ -410,21 +536,57 @@ fn logo_and_menu(
                         )
                         .clicked()
                     };
-                    if item(ui, "New memory box") {
+                    if !room.boxes.is_empty() {
+                        if fold_row(ui, t("My boxes"), !toggles.boxes_folded) {
+                            toggles.boxes_folded = !toggles.boxes_folded;
+                        }
+                        if !toggles.boxes_folded
+                            && let Some(id) = boxes_ui(ui, &room, &presence, &session)
+                        {
+                            switch_box(&mut room, &mut selection, id);
+                            toggles.menu_open = false;
+                        }
+                        ui.separator();
+                    }
+                    if item(ui, t("New memory box")) {
                         api.create_box(&editor::new_box_request(&room));
                         toggles.menu_open = false;
                     }
                     let friends = if toggles.people_open {
-                        "Hide friends"
+                        t("Hide friends")
                     } else {
-                        "Friends"
+                        t("Friends")
                     };
                     if item(ui, friends) {
                         toggles.people_open = !toggles.people_open;
                         toggles.menu_open = false;
                     }
+                    if item(ui, t("Recently deleted")) {
+                        toggles.trash_open = !toggles.trash_open;
+                        toggles.trash = None;
+                        if toggles.trash_open {
+                            api.load_trash();
+                        }
+                    }
+                    if toggles.trash_open {
+                        let toggles = &mut *toggles;
+                        trash_ui(
+                            ui,
+                            toggles.trash.as_deref(),
+                            &mut toggles.confirm_purge,
+                            &api,
+                        );
+                    }
                     ui.separator();
-                    if item(ui, "Log out") {
+                    if item(ui, t("My account")) {
+                        account.open(&session);
+                        toggles.menu_open = false;
+                    }
+                    let other = lang::get().other();
+                    if item(ui, other.name()) {
+                        web::choose_language(other);
+                    }
+                    if item(ui, t("Log out")) {
                         api.logout();
                         toggles.menu_open = false;
                     }
@@ -440,8 +602,238 @@ fn logo_and_menu(
     Ok(())
 }
 
-fn toasts(mut contexts: EguiContexts, mut toasts: ResMut<Toasts>, time: Res<Time>) -> Result {
+/// A heading of the menu with an arrow that folds what is under it. True if clicked.
+fn fold_row(ui: &mut egui::Ui, text: &str, unfolded: bool) -> bool {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(170.0, 26.0), egui::Sense::click());
+    let color = if r.hovered() {
+        palette::ACCENT
+    } else {
+        palette::INK
+    };
+    let c = egui::pos2(rect.left() + 5.0, rect.center().y);
+    let arrow = if unfolded {
+        [(-4.0, -2.0), (0.0, 2.5), (4.0, -2.0)]
+    } else {
+        [(-2.0, -4.0), (2.5, 0.0), (-2.0, 4.0)]
+    };
+    ui.painter().line(
+        arrow.map(|(x, y)| c + egui::vec2(x, y)).to_vec(),
+        egui::Stroke::new(1.5, color),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(14.0),
+        color,
+    );
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// The boxes to choose from, in the menu; the one on the table is marked. Returns the one
+/// clicked.
+fn boxes_ui(
+    ui: &mut egui::Ui,
+    room: &Room,
+    presence: &Presence,
+    session: &Session,
+) -> Option<Uuid> {
+    let mut chosen = None;
+    egui::ScrollArea::vertical()
+        .id_salt("my-boxes")
+        .max_height(230.0)
+        .show(ui, |ui| {
+            for b in &room.boxes {
+                let on_table = room.is_on_table(b.id);
+                let mut text = egui::text::LayoutJob::default();
+                let part = |text: &mut egui::text::LayoutJob, s: &str, size: f32, color| {
+                    text.append(
+                        s,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(size),
+                            color,
+                            ..default()
+                        },
+                    );
+                };
+                part(&mut text, &b.name, 14.0, palette::INK);
+                let from = (b.role != BoxRole::Owner)
+                    .then(|| tf("from {}", &[&b.owner.display_name]));
+                for more in from.into_iter().chain(presence.line(b.id, session)) {
+                    part(&mut text, &format!("  \u{00b7} {more}"), 11.0, palette::MUTED);
+                }
+                if ui.selectable_label(on_table, text).clicked() {
+                    chosen = Some(b.id);
+                }
+            }
+        });
+    chosen
+}
+
+/// Arrows at the bottom of the screen to leaf through the boxes.
+fn box_switcher(
+    mut contexts: EguiContexts,
+    mut room: ResMut<Room>,
+    mut selection: ResMut<Selection>,
+) -> Result {
+    let (n, Some(at)) = (room.boxes.len(), room.position_on_table()) else {
+        return Ok(());
+    };
+    if n < 2 || selection.selected.is_some() {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?;
+    let mut step = 0;
+    egui::Area::new(egui::Id::new("box-switcher"))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -22.0))
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            leather(16).show(ui, |ui| {
+                    ui.visuals_mut().override_text_color = Some(palette::CREAM);
+                    ui.horizontal(|ui| {
+                        let mut arrow = |text: &str, tip: &'static str| {
+                            let text = egui::RichText::new(text).size(20.0);
+                            ui.add(egui::Button::new(text).frame(false))
+                                .on_hover_text(t(tip))
+                                .clicked()
+                        };
+                        if arrow("\u{2039}", "Previous box") {
+                            step = -1;
+                        }
+                        ui.label(format!("{} / {n}", at + 1));
+                        let next = egui::RichText::new("\u{203a}").size(20.0);
+                        if ui
+                            .add(egui::Button::new(next).frame(false))
+                            .on_hover_text(t("Next box"))
+                            .clicked()
+                        {
+                            step = 1;
+                        }
+                    });
+                });
+        });
+    if step != 0
+        && let Some(id) = room.neighbour(step)
+    {
+        switch_box(&mut room, &mut selection, id);
+    }
+    Ok(())
+}
+
+/// The corners of the room fall into the dark, like in an old photograph.
+fn vignette(mut contexts: EguiContexts) -> Result {
+    const RINGS: u32 = 7;
+    const SPOKES: u32 = 40;
+    let ctx = contexts.ctx_mut()?;
+    let screen = ctx.content_rect();
+    let mut mesh = egui::Mesh::default();
+    for ring in 0..=RINGS {
+        let k = ring as f32 / RINGS as f32;
+        let dark = (k * k * 105.0) as u8;
+        // From an oval well inside the screen to one around its corners.
+        let half = screen.size() * 0.5 * (0.85 + 0.6 * k);
+        for spoke in 0..SPOKES {
+            let (s, c) = (spoke as f32 / SPOKES as f32 * std::f32::consts::TAU).sin_cos();
+            mesh.colored_vertex(
+                screen.center() + egui::vec2(c * half.x, s * half.y),
+                egui::Color32::from_rgba_unmultiplied(6, 3, 2, dark),
+            );
+        }
+    }
+    for ring in 0..RINGS {
+        for spoke in 0..SPOKES {
+            let at = |r: u32, s: u32| r * SPOKES + s % SPOKES;
+            let (a, b) = (at(ring, spoke), at(ring, spoke + 1));
+            let (c, d) = (at(ring + 1, spoke), at(ring + 1, spoke + 1));
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
+        }
+    }
+    ctx.layer_painter(egui::LayerId::background())
+        .add(egui::Shape::mesh(mesh));
+    Ok(())
+}
+
+/// The boxes I deleted, in the menu.
+fn trash_ui(
+    ui: &mut egui::Ui,
+    boxes: Option<&[TrashedBox]>,
+    confirm: &mut Option<Uuid>,
+    api: &Api,
+) {
+    let Some(boxes) = boxes else {
+        ui.spinner();
+        return;
+    };
+    if boxes.is_empty() {
+        ui.label(muted(t("No deleted boxes")).small());
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .max_height(180.0)
+        .show(ui, |ui| {
+            for b in boxes {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(&b.name).truncate())
+                        .on_hover_text(tf("Deleted on {}", &[&short_date(&b.deleted_at)]));
+                    if ui.small_button(t("Put back")).clicked() {
+                        api.restore_box(b.id);
+                    }
+                    if purge_button(ui, confirm, b.id) {
+                        api.purge_box(b.id);
+                    }
+                });
+            }
+        });
+    ui.label(muted(kept_for()).small());
+}
+
+/// Deletes something in the trash for good, asking once more. True when it should.
+pub fn purge_button(ui: &mut egui::Ui, asked: &mut Option<Uuid>, id: Uuid) -> bool {
+    let sure = *asked == Some(id);
+    let text = if sure {
+        egui::RichText::new(t("Sure?")).color(palette::ERROR)
+    } else {
+        muted("\u{00d7}")
+    };
+    let clicked = ui
+        .add(egui::Button::new(text).small())
+        .on_hover_text(t("Delete for good"))
+        .clicked();
+    if clicked {
+        *asked = (!sure).then_some(id);
+    }
+    clicked && sure
+}
+
+/// How long deleted things are kept.
+pub fn kept_for() -> String {
+    tf(
+        "Kept for {} days",
+        &[&storykeep_shared::limits::TRASH_DAYS],
+    )
+}
+
+fn toasts(
+    mut contexts: EguiContexts,
+    mut toasts: ResMut<Toasts>,
+    time: Res<Time>,
+    api: Res<Api>,
+) -> Result {
     const LIFETIME: f32 = 5.0;
+    /// Longer with something to click.
+    const UNDO_LIFETIME: f32 = 9.0;
+    // An error stays until it is dismissed.
+    let life = |toast: &Toast| {
+        if toast.error {
+            f32::MAX
+        } else if toast.undo.is_some() {
+            UNDO_LIFETIME
+        } else {
+            LIFETIME
+        }
+    };
     if toasts.list.is_empty() {
         return Ok(());
     }
@@ -449,11 +841,12 @@ fn toasts(mut contexts: EguiContexts, mut toasts: ResMut<Toasts>, time: Res<Time
     let dt = time.delta_secs();
     let mut dismissed = None;
     egui::Area::new(egui::Id::new("toasts"))
-        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -20.0))
+        // Above the arrows (`box_switcher`).
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -66.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             for (i, toast) in toasts.list.iter().enumerate() {
-                let fade = ((LIFETIME - toast.age) / 0.4).clamp(0.0, 1.0);
+                let fade = ((life(toast) - toast.age) / 0.4).clamp(0.0, 1.0);
                 let color = if toast.error {
                     palette::ERROR
                 } else {
@@ -469,13 +862,39 @@ fn toasts(mut contexts: EguiContexts, mut toasts: ResMut<Toasts>, time: Res<Time
                     .inner_margin(egui::Margin::symmetric(16, 9));
                 let response = frame
                     .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(&toast.text).color(color.gamma_multiply(fade)),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&toast.text).color(color.gamma_multiply(fade)),
+                            );
+                            let label = match toast.undo {
+                                Some(Undo::Reload) => t("Reload"),
+                                _ => t("Undo"),
+                            };
+                            if let Some(undo) = toast.undo
+                                && ui.button(label).clicked()
+                            {
+                                match undo {
+                                    Undo::Reload => web::reload(),
+                                    Undo::Box(id) => api.restore_box(id),
+                                    Undo::Item { box_id, item_id } => {
+                                        api.restore_item(box_id, item_id)
+                                    }
+                                }
+                                dismissed = Some(i);
+                            }
+                            if toast.error
+                                && ui
+                                    .add(egui::Button::new("\u{00d7}").frame(false))
+                                    .on_hover_text(t("Close"))
+                                    .clicked()
+                            {
+                                dismissed = Some(i);
+                            }
+                        });
                     })
-                    .response
-                    .interact(egui::Sense::click());
-                if response.clicked() {
+                    .response;
+                // (A click sense over the whole toast would take the button's clicks.)
+                if toast.undo.is_none() && !toast.error && response.interact(egui::Sense::click()).clicked() {
                     dismissed = Some(i);
                 }
             }
@@ -486,12 +905,52 @@ fn toasts(mut contexts: EguiContexts, mut toasts: ResMut<Toasts>, time: Res<Time
     for t in &mut toasts.list {
         t.age += dt;
     }
-    toasts.list.retain(|t| t.age < LIFETIME);
+    toasts.list.retain(|t| t.age < life(t));
     ctx.request_repaint();
     Ok(())
 }
 
-fn boot_overlay(mut contexts: EguiContexts, state: Res<State<AppState>>) -> Result {
+/// A word in the corner while live updates are interrupted.
+fn connection_badge(
+    mut contexts: EguiContexts,
+    mut replies: MessageReader<ApiReply>,
+    time: Res<Time<Real>>,
+    mut lost: Local<Option<f32>>,
+) -> Result {
+    for reply in replies.read() {
+        match reply {
+            ApiReply::LiveLost => *lost = Some(0.0),
+            ApiReply::LiveConnected => *lost = None,
+            _ => {}
+        }
+    }
+    let Some(since) = lost.as_mut() else {
+        return Ok(());
+    };
+    *since += time.delta_secs();
+    // Most of the time it is back before anybody would notice.
+    if *since < 1.5 {
+        return Ok(());
+    }
+    egui::Area::new(egui::Id::new("connection"))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 16.0))
+        .show(contexts.ctx_mut()?, |ui| {
+            leather(12).show(ui, |ui| {
+                    ui.visuals_mut().override_text_color = Some(palette::CREAM);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(13.0).color(palette::BRASS));
+                        ui.label(t("Reconnecting\u{2026}"));
+                    });
+                });
+        });
+    Ok(())
+}
+
+fn boot_overlay(
+    mut contexts: EguiContexts,
+    state: Res<State<AppState>>,
+    check: Res<SessionCheck>,
+) -> Result {
     if *state.get() != AppState::Boot {
         return Ok(());
     }
@@ -502,7 +961,12 @@ fn boot_overlay(mut contexts: EguiContexts, state: Res<State<AppState>>) -> Resu
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().color(palette::CREAM));
                 ui.label(
-                    egui::RichText::new("Opening your keepsakes\u{2026}").color(palette::CREAM),
+                    egui::RichText::new(if check.failing() {
+                        t("The server can't be reached. Trying again\u{2026}")
+                    } else {
+                        t("Opening your keepsakes\u{2026}")
+                    })
+                    .color(palette::CREAM),
                 );
             });
         });

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE box_items SET transform = $3 WHERE id = $2 AND box_id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "91f9fa283dcdfdd18aed6c22f78ff8c08da0ade630f3ce525725110e2d87131c"
+}

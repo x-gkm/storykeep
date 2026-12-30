@@ -11,6 +11,8 @@ use bevy::prelude::*;
 use bevy::world_serialization::WorldInstanceReady;
 use storykeep_shared::{BoxDims, BoxStyle};
 
+use crate::textures::{Surfaces, project_uvs};
+
 /// Lid rotation when fully open.
 pub const LID_OPEN_ANGLE: f32 = 1.85;
 
@@ -18,7 +20,8 @@ pub struct ModelPlugin;
 
 impl Plugin for ModelPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, (preload_models, make_brushed_metal))
+        app.init_resource::<Surfaces>()
+            .add_systems(Startup, preload_models)
             .add_systems(
                 PostUpdate,
                 (pose_models, sync_linings).before(TransformSystems::Propagate),
@@ -111,18 +114,36 @@ fn on_model_ready(
     names: Query<&Name>,
     materials: Query<&GltfMaterialName>,
     mut assets: ResMut<Assets<StandardMaterial>>,
-    brushed: Res<BrushedMetal>,
+    surfaces: Res<Surfaces>,
+    meshes_of: Query<&Mesh3d>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut brass: Local<Option<Handle<StandardMaterial>>>,
 ) {
     let Ok(mut model) = models.get_mut(ev.entity) else {
         return;
     };
-    // Brushed metal on the outside, a darker shade of it inside.
-    if let Some(mut body) = assets.get_mut(&model.body)
-        && body.base_color_texture.is_none()
-    {
-        body.base_color_texture = Some(brushed.0.clone());
+    // Wood or metal on the outside, velvet in a darker shade of it inside.
+    if let Some(mut body) = assets.get_mut(&model.body) {
+        let surface = surfaces.of(&body).clone();
+        surface.put_on(&mut body);
     }
-    let lining = assets.get(&model.body).map(lining_of).unwrap_or_default();
+    let lining = assets
+        .get(&model.body)
+        .map(|body| lining_of(body, &surfaces))
+        .unwrap_or_default();
+    let brass = brass
+        .get_or_insert_with(|| {
+            let mut m = StandardMaterial {
+                // Old brass, dulled: some of it takes light like any other surface.
+                base_color: Color::srgb(0.70, 0.56, 0.33),
+                metallic: 0.55,
+                perceptual_roughness: 0.5,
+                ..default()
+            };
+            surfaces.metal.put_on(&mut m);
+            assets.add(m)
+        })
+        .clone();
     let lining = assets.add(lining);
     model.lining = Some(lining.clone());
     let mut parts = (None, None, None);
@@ -133,6 +154,11 @@ fn on_model_ready(
             Ok("Lid") => parts.2 = Some(e),
             _ => {}
         }
+        if let Ok(mesh) = meshes_of.get(e)
+            && let Some(mut mesh) = meshes.get_mut(&mesh.0)
+        {
+            project_uvs(&mut mesh);
+        }
         if let Ok(material) = materials.get(e) {
             let mut entity = commands.entity(e);
             match material.0.as_str() {
@@ -141,6 +167,9 @@ fn on_model_ready(
                 }
                 "Lining" => {
                     entity.insert(MeshMaterial3d(lining.clone()));
+                }
+                "Trim" => {
+                    entity.insert(MeshMaterial3d(brass.clone()));
                 }
                 _ => {}
             }
@@ -193,81 +222,47 @@ pub fn interior(style: BoxStyle) -> Vec2 {
     (Vec2::new(d.width, d.depth) - 2.0 * BoxDims::WALL) * 0.94
 }
 
-/// A darker, slightly rougher shade of a box's material for its inside.
-fn lining_of(body: &StandardMaterial) -> StandardMaterial {
+/// The inside of a box: velvet in a darker shade of its colour.
+fn lining_of(body: &StandardMaterial, surfaces: &Surfaces) -> StandardMaterial {
     let c = body.base_color.to_srgba();
-    StandardMaterial {
-        base_color: Color::srgba(c.red * 0.62, c.green * 0.6, c.blue * 0.58, c.alpha),
-        perceptual_roughness: (body.perceptual_roughness + 0.12).min(1.0),
-        // Plain inside: brushing would show as rings on the lid.
-        base_color_texture: None,
+    let mut lining = StandardMaterial {
+        base_color: Color::srgba(c.red * 0.78, c.green * 0.74, c.blue * 0.7, c.alpha),
+        perceptual_roughness: 1.0,
+        metallic: 0.0,
+        reflectance: 0.2,
+        clearcoat: 0.0,
         ..body.clone()
-    }
+    };
+    surfaces.felt.put_on(&mut lining);
+    lining
 }
 
-/// Keeps each lining in step with its box's (live-edited) material.
-fn sync_linings(models: Query<&BoxModel>, mut assets: ResMut<Assets<StandardMaterial>>) {
+/// Keeps each box's texture and lining in step with its (live-edited) material.
+fn sync_linings(
+    models: Query<&BoxModel>,
+    mut assets: ResMut<Assets<StandardMaterial>>,
+    surfaces: Res<Surfaces>,
+) {
     for model in &models {
         let Some(lining) = &model.lining else {
             continue;
         };
-        let Some(wanted) = assets.get(&model.body).map(lining_of) else {
+        let Some(body) = assets.get(&model.body) else {
             continue;
         };
+        let surface = surfaces.of(body);
+        let wanted = lining_of(body, &surfaces);
+        if !surface.is_on(body)
+            && let Some(mut body) = assets.get_mut(&model.body)
+        {
+            surface.put_on(&mut body);
+        }
         let stale = assets.get(lining).is_some_and(|m| {
             m.base_color != wanted.base_color
-                || m.metallic != wanted.metallic
-                || m.perceptual_roughness != wanted.perceptual_roughness
                 || m.emissive != wanted.emissive
         });
         if stale && let Some(mut m) = assets.get_mut(lining) {
             *m = wanted;
         }
     }
-}
-
-/// Streaky grey texture that makes plain metal read as brushed.
-#[derive(Resource)]
-pub struct BrushedMetal(pub Handle<Image>);
-
-fn make_brushed_metal(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
-    use bevy::asset::RenderAssetUsages;
-    use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
-    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-
-    const SIZE: u32 = 256;
-    let hash = |i: u32| {
-        let mut x = i.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
-        x ^= x >> 15;
-        x = x.wrapping_mul(0x2C1B_3C6D);
-        x ^= x >> 12;
-        (x % 1000) as f32 / 1000.0
-    };
-    let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        // Streaks run along U (around the box): brightness varies across rows.
-        let row = 0.9 + 0.06 * hash(y) + 0.03 * hash(y / 7 + 9000);
-        for x in 0..SIZE {
-            let v = (row + 0.03 * (hash(y * SIZE + x) - 0.5)).clamp(0.0, 1.0);
-            let b = (v * 255.0) as u8;
-            data.extend([b, b, b, 255]);
-        }
-    }
-    let mut image = Image::new(
-        Extent3d {
-            width: SIZE,
-            height: SIZE,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        ..ImageSamplerDescriptor::linear()
-    });
-    commands.insert_resource(BrushedMetal(images.add(image)));
 }

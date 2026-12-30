@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM memory_boxes WHERE id = $1 AND owner_id = $2 AND deleted_at IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3dc984cb4ccab1a66ad8a30f462b479b01a5bf1d9ee148cda9cbdbd6a8cf4d6c"
+}

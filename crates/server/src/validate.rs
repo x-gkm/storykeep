@@ -1,6 +1,7 @@
 //! Input validation helpers. Limits come from `storykeep_shared::limits` and are
 //! counted in characters (not bytes).
 
+use chrono::{DateTime, Days, Utc};
 use storykeep_shared::{Appearance, BoxPlacement, ItemTransform, limits};
 
 use crate::error::{AppError, AppResult};
@@ -115,6 +116,43 @@ pub fn caption(s: &str) -> AppResult<String> {
         return Err(AppError::bad_request(format!(
             "caption must be at most {} characters",
             limits::CAPTION_MAX
+        )));
+    }
+    Ok(s.to_owned())
+}
+
+pub fn place_name(s: &str) -> AppResult<String> {
+    single_line("name", s, 1, limits::NOTE_TITLE_MAX)
+}
+
+pub fn position(lat: f64, lon: f64) -> AppResult<()> {
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err(AppError::bad_request("there is no such place on the map"));
+    }
+    Ok(())
+}
+
+/// When something sealed now may be opened.
+pub fn opens_at(at: DateTime<Utc>) -> AppResult<()> {
+    let now = Utc::now();
+    if at <= now {
+        return Err(AppError::bad_request(
+            "the opening time must be in the future",
+        ));
+    }
+    if at > now + Days::new(366 * u64::from(limits::SEAL_MAX_YEARS)) {
+        return Err(AppError::bad_request("the opening time is too far away"));
+    }
+    Ok(())
+}
+
+/// Trimmed, not empty.
+pub fn comment(s: &str) -> AppResult<String> {
+    let s = s.trim();
+    if !(1..=limits::COMMENT_MAX).contains(&char_len(s)) {
+        return Err(AppError::bad_request(format!(
+            "comment must be 1 to {} characters",
+            limits::COMMENT_MAX
         )));
     }
     Ok(s.to_owned())

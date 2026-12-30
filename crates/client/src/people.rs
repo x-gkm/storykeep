@@ -7,11 +7,14 @@ use std::collections::HashSet;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy_egui::{EguiContext, egui};
-use storykeep_shared::{BoxDetail, Connection, ConnectionStatus, MemoryBox, ServerEvent, limits};
+use storykeep_shared::{
+    BoxDetail, BoxRole, BoxShare, Connection, ConnectionStatus, MemoryBox, ServerEvent, limits,
+};
 use uuid::Uuid;
 
 use crate::api::{Api, ApiReply};
 use crate::camera::{OrbitCamera, apply_camera};
+use crate::lang::{t, tf};
 use crate::panels::{
     PanelContext, PanelKind, PanelPass, PanelPlacement, Panels, card, panel_ctx, scroll_area,
 };
@@ -81,10 +84,10 @@ fn announce_changes(before: &[Connection], after: &[Connection], toasts: &mut To
         let was = before.iter().find(|b| b.id == c.id);
         match (c.status, c.outgoing, was.map(|b| b.status)) {
             (ConnectionStatus::Pending, false, None) => {
-                toasts.info(format!("{} wants to connect", c.user.display_name))
+                toasts.info(tf("{} wants to connect", &[&c.user.display_name]))
             }
             (ConnectionStatus::Accepted, true, Some(ConnectionStatus::Pending)) => toasts.info(
-                format!("{} accepted your request", c.user.display_name),
+                tf("{} accepted your request", &[&c.user.display_name]),
             ),
             _ => {}
         }
@@ -124,9 +127,9 @@ fn handle_people_replies(
                         people.error = None;
                         if c.status == ConnectionStatus::Accepted {
                             toasts
-                                .info(format!("You're now connected with {}", c.user.display_name));
+                                .info(tf("You're now connected with {}", &[&c.user.display_name]));
                         } else {
-                            toasts.info(format!("Request sent to {}", c.user.display_name));
+                            toasts.info(tf("Request sent to {}", &[&c.user.display_name]));
                         }
                     }
                     Err(e) => people.error = Some(e.message.clone()),
@@ -135,9 +138,9 @@ fn handle_people_replies(
             ApiReply::ConnectionAccepted(result) => match result {
                 Ok(c) => {
                     people.upsert(c);
-                    toasts.info(format!("You're now connected with {}", c.user.display_name));
+                    toasts.info(tf("You're now connected with {}", &[&c.user.display_name]));
                 }
-                Err(e) => toasts.error(format!("Could not accept: {e}")),
+                Err(e) => toasts.error(tf("Could not accept: {}", &[e])),
             },
             ApiReply::ConnectionRemoved { id, result } => match result {
                 Ok(()) => {
@@ -149,12 +152,12 @@ fn handle_people_replies(
                         api.load_box(id);
                     }
                 }
-                Err(e) => toasts.error(format!("Could not remove: {e}")),
+                Err(e) => toasts.error(tf("Could not remove: {}", &[e])),
             },
             ApiReply::ShareChanged {
                 box_id,
                 user,
-                shared,
+                role,
                 result,
             } => {
                 people.pending_shares.remove(&(*box_id, user.id));
@@ -163,13 +166,19 @@ fn handle_people_replies(
                         if let Some(detail) =
                             open.detail.as_mut().filter(|d| d.memory_box.id == *box_id)
                         {
-                            detail.shared_with.retain(|u| u.id != user.id);
-                            if *shared {
-                                detail.shared_with.push(user.clone());
+                            let shares = &mut detail.shared_with;
+                            let known = shares.iter_mut().find(|s| s.user.id == user.id);
+                            match (role, known) {
+                                (Some(role), Some(share)) => share.role = *role,
+                                (Some(role), None) => shares.push(BoxShare {
+                                    user: user.clone(),
+                                    role: *role,
+                                }),
+                                (None, _) => shares.retain(|s| s.user.id != user.id),
                             }
                         }
                     }
-                    Err(e) => toasts.error(format!("Could not change sharing: {e}")),
+                    Err(e) => toasts.error(tf("Could not change sharing: {}", &[e])),
                 }
             }
             _ => {}
@@ -225,14 +234,14 @@ fn people_card(
     };
     card(&ctx, &mut panels, PanelKind::People, |ui| {
         ui.horizontal(|ui| {
-            title(ui, "Fellow Keepers");
+            title(ui, t("Fellow Keepers"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if ui.add(egui::Button::new("\u{00d7}").frame(false)).clicked() {
                     toggles.people_open = false;
                 }
             });
         });
-        small_caps(ui, "Share boxes with friends");
+        small_caps(ui, t("Share boxes with friends"));
         ui.add_space(6.0);
         people_ui(ui, &session, &mut people, &api);
     });
@@ -251,16 +260,16 @@ fn heading(ui: &mut egui::Ui, text: &str) {
 fn people_ui(ui: &mut egui::Ui, session: &Session, people: &mut People, api: &Api) {
     if let Some(me) = &session.me {
         ui.horizontal_wrapped(|ui| {
-            ui.label(muted("Your find name:"));
+            ui.label(muted(t("Your find name:")));
             ui.label(egui::RichText::new(&me.find_name).strong().monospace());
-            if ui.small_button("Copy").clicked() {
+            if ui.small_button(t("Copy")).clicked() {
                 ui.ctx().copy_text(me.find_name.clone());
             }
         });
-        ui.label(muted("Share it with friends so they can connect with you.").small());
+        ui.label(muted(t("Share it with friends so they can connect with you.")).small());
     }
 
-    heading(ui, "Connect");
+    heading(ui, t("Connect"));
     let mut submit = false;
     // Right-to-left so the field takes exactly the width the button leaves. (Sizing it
     // from a guess made the row overflow, and the resizable panel grew every frame.)
@@ -271,12 +280,12 @@ fn people_ui(ui: &mut egui::Ui, session: &Session, people: &mut People, api: &Ap
         |ui| {
             let ok = people.find_input.trim().chars().count() >= limits::FIND_NAME_MIN
                 && !people.connecting;
-            if ui.add_enabled(ok, egui::Button::new("Connect")).clicked() {
+            if ui.add_enabled(ok, egui::Button::new(t("Connect"))).clicked() {
                 submit = true;
             }
             let r = ui.add(
                 egui::TextEdit::singleline(&mut people.find_input)
-                    .hint_text("their find name")
+                    .hint_text(t("their find name"))
                     .char_limit(limits::FIND_NAME_MAX)
                     .desired_width(ui.available_width()),
             );
@@ -308,15 +317,15 @@ fn lists_ui(ui: &mut egui::Ui, people: &mut People, api: &Api) {
         .cloned()
         .collect();
     if !incoming.is_empty() {
-        heading(ui, "Wants to connect");
+        heading(ui, t("Wants to connect"));
         for c in incoming {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&c.user.display_name).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Decline").clicked() {
+                    if ui.small_button(t("Decline")).clicked() {
                         api.remove_connection(c.id);
                     }
-                    if ui.small_button("Accept").clicked() {
+                    if ui.small_button(t("Accept")).clicked() {
                         api.accept_connection(c.id);
                     }
                 });
@@ -324,13 +333,13 @@ fn lists_ui(ui: &mut egui::Ui, people: &mut People, api: &Api) {
         }
     }
 
-    heading(ui, "Friends");
+    heading(ui, t("Friends"));
     let friends: Vec<Connection> = people.accepted().cloned().collect();
     if friends.is_empty() {
         let text = if people.loaded {
-            "No connections yet."
+            t("No connections yet.")
         } else {
-            "Loading\u{2026}"
+            t("Loading\u{2026}")
         };
         ui.label(muted(text));
     }
@@ -339,11 +348,11 @@ fn lists_ui(ui: &mut egui::Ui, people: &mut People, api: &Api) {
             ui.label(&c.user.display_name);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if people.confirm_remove == Some(c.id) {
-                    if ui.small_button("Keep").clicked() {
+                    if ui.small_button(t("Keep")).clicked() {
                         people.confirm_remove = None;
                     }
                     if ui
-                        .small_button(egui::RichText::new("Remove").color(palette::ERROR))
+                        .small_button(egui::RichText::new(t("Remove")).color(palette::ERROR))
                         .clicked()
                     {
                         api.remove_connection(c.id);
@@ -352,7 +361,7 @@ fn lists_ui(ui: &mut egui::Ui, people: &mut People, api: &Api) {
                 } else {
                     if ui
                         .small_button("\u{00d7}")
-                        .on_hover_text("Remove connection")
+                        .on_hover_text(t("Remove connection"))
                         .clicked()
                     {
                         people.confirm_remove = Some(c.id);
@@ -369,17 +378,27 @@ fn lists_ui(ui: &mut egui::Ui, people: &mut People, api: &Api) {
         .cloned()
         .collect();
     if !outgoing.is_empty() {
-        heading(ui, "Waiting for them");
+        heading(ui, t("Waiting for them"));
         for c in outgoing {
             ui.horizontal(|ui| {
                 ui.label(&c.user.display_name);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Cancel").clicked() {
+                    if ui.small_button(t("Cancel")).clicked() {
                         api.remove_connection(c.id);
                     }
                 });
             });
         }
+    }
+}
+
+/// What a role allows, to go after "you" or "they".
+pub fn may(role: BoxRole) -> &'static str {
+    match role {
+        BoxRole::Owner => t("can do everything"),
+        BoxRole::Editor => t("can edit everything"),
+        BoxRole::Contributor => t("can add notes and photos"),
+        BoxRole::Viewer => t("can look inside"),
     }
 }
 
@@ -396,24 +415,24 @@ pub fn sharing_ui(ui: &mut egui::Ui, b: &MemoryBox, detail: Option<&BoxDetail>, 
         ui.spinner();
         return;
     };
-    ui.label(muted(
-        "Friends you share this box with get the very same box on their table: \
-         they can add notes and photos and rearrange what is inside.",
-    ));
+    ui.label(muted(t(
+        "Friends you share this box with get the very same box on their table. \
+         You choose what each of them may do."
+    )));
     ui.add_space(6.0);
     let friends: Vec<Connection> = p.people.accepted().cloned().collect();
     if friends.is_empty() {
-        ui.label(muted(
-            "Connect with someone first (Menu \u{2192} Friends) to share this box.",
-        ));
+        ui.label(muted(t(
+            "Connect with someone first (Menu \u{2192} Friends) to share this box."
+        )));
         return;
     }
     for c in friends {
-        let shared = detail.shared_with.iter().any(|u| u.id == c.user.id);
+        let share = detail.shared_with.iter().find(|s| s.user.id == c.user.id);
         let key = (b.id, c.user.id);
         let busy = p.people.pending_shares.contains(&key);
         ui.horizontal(|ui| {
-            let mut checked = shared;
+            let mut checked = share.is_some();
             if ui
                 .add_enabled(
                     !busy,
@@ -422,17 +441,54 @@ pub fn sharing_ui(ui: &mut egui::Ui, b: &MemoryBox, detail: Option<&BoxDetail>, 
                 .changed()
             {
                 p.people.pending_shares.insert(key);
-                p.api.set_share(b.id, c.user.clone(), checked);
+                p.api
+                    .set_share(b.id, c.user.clone(), checked.then_some(BoxRole::Contributor));
             }
             if busy {
                 ui.spinner();
             }
+            let Some(share) = share else {
+                return;
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut role = share.role;
+                ui.add_enabled_ui(!busy, |ui| {
+                    egui::ComboBox::from_id_salt(("share-role", c.user.id))
+                        .selected_text(t(role.label()))
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            for r in BoxRole::SHARED {
+                                ui.selectable_value(&mut role, r, t(r.label()));
+                            }
+                        });
+                });
+                if role != share.role {
+                    p.people.pending_shares.insert(key);
+                    p.api.set_share(b.id, c.user.clone(), Some(role));
+                }
+            });
         });
     }
+    if !detail.shared_with.is_empty() {
+        ui.add_space(6.0);
+        for (role, what) in [
+            (BoxRole::Viewer, t("see what is inside, change nothing")),
+            (
+                BoxRole::Contributor,
+                t("add things, change their own, move anything"),
+            ),
+            (
+                BoxRole::Editor,
+                t("also change or delete anything inside, and the box's name and look"),
+            ),
+        ] {
+            ui.label(muted(format!("{}: {what}", t(role.label()))).small());
+        }
+    }
     // Shares with people who are no longer connections (shouldn't normally happen).
-    for u in &detail.shared_with {
-        if !p.people.accepted().any(|c| c.user.id == u.id) {
-            ui.label(muted(format!("also shared with {}", u.display_name)));
+    for s in &detail.shared_with {
+        if !p.people.accepted().any(|c| c.user.id == s.user.id) {
+            ui.label(muted(tf("also shared with {}", &[&s.user.display_name])));
         }
     }
 }

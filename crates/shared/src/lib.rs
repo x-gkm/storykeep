@@ -19,6 +19,10 @@ pub const API_PREFIX: &str = "/api";
 /// Max accepted image upload size in bytes (10 MiB).
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
+/// How much one user's images may take up in all (100 MiB). Deleted ones count until they
+/// are deleted for good.
+pub const MAX_USER_IMAGE_BYTES: u64 = 100 * 1024 * 1024;
+
 /// Image content types the server accepts.
 pub const ALLOWED_IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
 
@@ -34,6 +38,13 @@ pub mod limits {
     pub const NOTE_TITLE_MAX: usize = 120;
     pub const NOTE_BODY_MAX: usize = 20_000;
     pub const CAPTION_MAX: usize = 500;
+    pub const COMMENT_MAX: usize = 500;
+    /// Comments one item can have.
+    pub const COMMENTS_PER_ITEM: usize = 200;
+    /// How long a deleted box or item can still be put back.
+    pub const TRASH_DAYS: u32 = 30;
+    /// Longest a time capsule or a letter can be sealed for.
+    pub const SEAL_MAX_YEARS: u32 = 100;
 }
 
 // ---------------------------------------------------------------------------
@@ -64,6 +75,8 @@ pub enum ErrorCode {
     PayloadTooLarge,
     /// 415
     UnsupportedMediaType,
+    /// 429: `Retry-After` says for how many seconds.
+    TooManyRequests,
     /// 500
     Internal,
 }
@@ -311,9 +324,59 @@ impl Appearance {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BoxRole {
+    /// Everything, and only they can share or delete the box.
     Owner,
-    /// Shared with the caller: can view, add/edit/delete their own items, and move any item.
+    /// Shared with the caller: can also rename and restyle the box, and edit or delete
+    /// anybody's items.
+    Editor,
+    /// Shared with the caller: can add items, edit or delete their own, and move any item.
+    Contributor,
+    /// Shared with the caller: can only look.
     Viewer,
+}
+
+impl BoxRole {
+    /// The roles a box can be shared with, from least to most allowed.
+    pub const SHARED: [BoxRole; 3] = [BoxRole::Viewer, BoxRole::Contributor, BoxRole::Editor];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BoxRole::Owner => "owner",
+            BoxRole::Editor => "editor",
+            BoxRole::Contributor => "contributor",
+            BoxRole::Viewer => "viewer",
+        }
+    }
+
+    /// One of [`BoxRole::SHARED`] by name.
+    pub fn parse_shared(s: &str) -> Option<Self> {
+        Self::SHARED.into_iter().find(|r| r.as_str() == s)
+    }
+
+    /// Human-readable name.
+    pub fn label(self) -> &'static str {
+        match self {
+            BoxRole::Owner => "Owner",
+            BoxRole::Editor => "Can edit",
+            BoxRole::Contributor => "Can add",
+            BoxRole::Viewer => "Can look",
+        }
+    }
+
+    /// May add items and move any of them.
+    pub fn can_add(self) -> bool {
+        self != BoxRole::Viewer
+    }
+
+    /// May rename and restyle the box, and edit or delete anybody's items.
+    pub fn can_edit(self) -> bool {
+        matches!(self, BoxRole::Owner | BoxRole::Editor)
+    }
+
+    /// May edit or delete an item, their own (`mine`) or somebody else's.
+    pub fn can_edit_item(self, mine: bool) -> bool {
+        self.can_edit() || (mine && self.can_add())
+    }
 }
 
 /// Where a box stands on one user's tabletop. Every user arranges their own table, so
@@ -360,8 +423,40 @@ pub struct MemoryBox {
     /// the table whether or not the box is open.
     #[serde(default)]
     pub on_lid: Vec<BoxItem>,
+    /// Set if the box is, or was, a time capsule.
+    #[serde(default)]
+    pub seal: Option<Seal>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl MemoryBox {
+    /// A time capsule still shut: nobody sees what is inside or changes it.
+    pub fn is_sealed(&self) -> bool {
+        self.seal.is_some_and(|s| s.is_shut())
+    }
+}
+
+/// Something shut until a moment chosen when sealing it: a box (a time capsule) or a note
+/// (a letter). Until it is opened the server gives its contents to nobody, its owner and
+/// author included. It can't be opened early, and once opened never be sealed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seal {
+    /// From then on it can be opened.
+    pub opens_at: DateTime<Utc>,
+    pub opened_at: Option<DateTime<Utc>>,
+}
+
+impl Seal {
+    pub fn is_shut(&self) -> bool {
+        self.opened_at.is_none()
+    }
+}
+
+/// `POST /api/boxes/{id}/seal`: makes the box a time capsule. Owner only, once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SealRequest {
+    pub opens_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,7 +468,8 @@ pub struct CreateBoxRequest {
     pub appearance: Appearance,
 }
 
-/// Owner only. Absent fields are left unchanged.
+/// Owner or editor. Absent fields are left unchanged: send only what was changed, so two
+/// people changing different things don't undo each other.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateBoxRequest {
     pub name: Option<String>,
@@ -388,7 +484,22 @@ pub struct BoxDetail {
     /// Oldest first.
     pub items: Vec<BoxItem>,
     /// Users (other than the owner) the box is shared with. Only filled for the owner.
-    pub shared_with: Vec<PublicUser>,
+    pub shared_with: Vec<BoxShare>,
+}
+
+/// Somebody a box is shared with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxShare {
+    pub user: PublicUser,
+    /// One of [`BoxRole::SHARED`].
+    pub role: BoxRole,
+}
+
+/// `PUT /api/boxes/{id}/shares/{user_id}`: shares the box, or changes what they may do.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareRequest {
+    /// One of [`BoxRole::SHARED`].
+    pub role: BoxRole,
 }
 
 // ---------------------------------------------------------------------------
@@ -398,8 +509,20 @@ pub struct BoxDetail {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemContent {
-    Note { title: String, body: String },
-    Image { image: ImageInfo, caption: String },
+    Note {
+        title: String,
+        body: String,
+    },
+    Image {
+        image: ImageInfo,
+        caption: String,
+    },
+    /// A point on the map (degrees, WGS 84).
+    Place {
+        name: String,
+        lat: f64,
+        lon: f64,
+    },
 }
 
 /// The face of a box an item lies or hangs on.
@@ -448,7 +571,7 @@ impl ItemSurface {
     }
 }
 
-/// Where an item lies in (or on) its box. Anyone who can see the box may move items.
+/// Where an item lies in (or on) its box. Anyone but a viewer may move items.
 ///
 /// `x` / `y` are fractions of the usable rectangle of `surface` (−0.5 ..= 0.5), so they
 /// survive resizing the box. Looking at the surface (from inside the box for walls and
@@ -512,8 +635,62 @@ pub struct BoxItem {
     pub content: ItemContent,
     /// `None` until someone places it; clients lay such items out automatically.
     pub transform: Option<ItemTransform>,
+    /// Who gave it a heart, first one first.
+    #[serde(default)]
+    pub hearts: Vec<PublicUser>,
+    /// Oldest first.
+    #[serde(default)]
+    pub comments: Vec<ItemComment>,
+    /// Set for a sealed letter, opened or not. While shut its `body` comes empty.
+    #[serde(default)]
+    pub seal: Option<Seal>,
     pub created_at: DateTime<Utc>,
+    /// When its text last changed (not when it was moved, hearted or commented on).
     pub updated_at: DateTime<Utc>,
+}
+
+impl BoxItem {
+    /// A letter still sealed.
+    pub fn is_sealed(&self) -> bool {
+        self.seal.is_some_and(|s| s.is_shut())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemComment {
+    pub id: Uuid,
+    pub author: PublicUser,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// `POST …/items/{id}/comments`: anyone in the box but a viewer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommentRequest {
+    pub body: String,
+}
+
+/// A deleted item that can still be put back (`GET /api/boxes/{id}/trash`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrashedItem {
+    pub item: BoxItem,
+    pub deleted_at: DateTime<Utc>,
+}
+
+/// `GET /api/images/usage`: how much my images take up, and may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageUsage {
+    pub used: u64,
+    pub limit: u64,
+}
+
+/// A deleted box of mine that can still be put back (`GET /api/trash`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrashedBox {
+    pub id: Uuid,
+    pub name: String,
+    pub item_count: i64,
+    pub deleted_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -522,6 +699,16 @@ pub enum CreateItemRequest {
     Note {
         title: String,
         body: String,
+        #[serde(default)]
+        transform: Option<ItemTransform>,
+        /// Seals it as a letter nobody can read until then.
+        #[serde(default)]
+        opens_at: Option<DateTime<Utc>>,
+    },
+    Place {
+        name: String,
+        lat: f64,
+        lon: f64,
         #[serde(default)]
         transform: Option<ItemTransform>,
     },
@@ -535,13 +722,18 @@ pub enum CreateItemRequest {
     },
 }
 
-/// Author only (or box owner). Fields that don't apply to the item kind are ignored.
-/// Moving an item is `PUT …/items/{id}/transform` instead, open to every box member.
+/// Author, box owner or editor. Fields that don't apply to the item kind are ignored.
+/// Moving an item is `PUT …/items/{id}/transform` instead, open to all but viewers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateItemRequest {
+    /// Of a note, or the name of a place.
     pub title: Option<String>,
     pub body: Option<String>,
     pub caption: Option<String>,
+    /// The `updated_at` of the version that was edited. If somebody changed the item
+    /// since, the answer is 409 instead of overwriting their text. Absent: overwrite.
+    #[serde(default)]
+    pub base_updated_at: Option<DateTime<Utc>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +755,36 @@ pub struct EventTicket {
     pub ticket: String,
 }
 
+/// `POST /api/me/password`. Signs the user out everywhere else.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current: String,
+    pub new: String,
+}
+
+/// `DELETE /api/me`: the account and everything of it, for good.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteAccountRequest {
+    pub password: String,
+}
+
+/// `PUT /api/presence`: the box open in this tab, if any (the tab is the event socket
+/// named by [`CLIENT_ID_HEADER`]; closing it takes the user out of the box).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresenceRequest {
+    pub box_id: Option<Uuid>,
+}
+
+/// Who has a box open right now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxPresence {
+    pub box_id: Uuid,
+    /// Grows with every change: answers and events can overtake each other, and the
+    /// highest one is right. Starts over with the server (and so with the socket).
+    pub version: u64,
+    pub users: Vec<PublicUser>,
+}
+
 /// Something changed for the user: pushed as JSON text frames over the event socket.
 ///
 /// Events carry what is the same for every viewer; whatever is per user (a box's role
@@ -571,20 +793,35 @@ pub struct EventTicket {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
     /// First frame on a new socket: its id, for [`CLIENT_ID_HEADER`].
-    Hello { client_id: Uuid },
+    Hello {
+        client_id: Uuid,
+    },
     /// Connection requests or friends changed: `GET /api/connections` again.
     Connections,
     /// Boxes came onto or left my table, or moved on it: `GET /api/boxes` again.
     Boxes,
     /// A box's shares changed: `GET /api/boxes/{id}` again if it is open.
-    BoxShares { box_id: Uuid },
-    /// A box was renamed or restyled. Only its own fields count (name, style,
-    /// appearance, `updated_at`): role, placement, `on_lid` and `item_count` are mine.
-    BoxUpdated { memory_box: MemoryBox },
-    ItemCreated { item: BoxItem },
-    /// Edited or moved.
-    ItemUpdated { item: BoxItem },
-    ItemDeleted { box_id: Uuid, item_id: Uuid },
+    BoxShares {
+        box_id: Uuid,
+    },
+    /// A box was renamed, restyled, sealed or opened. Only its own fields count (name,
+    /// style, appearance, seal, `updated_at`): role, placement, `on_lid` and `item_count` are mine.
+    BoxUpdated {
+        memory_box: MemoryBox,
+    },
+    ItemCreated {
+        item: BoxItem,
+    },
+    /// Edited, moved, hearted or commented on.
+    ItemUpdated {
+        item: BoxItem,
+    },
+    ItemDeleted {
+        box_id: Uuid,
+        item_id: Uuid,
+    },
+    /// Somebody opened or shut a box: everybody who has it open now.
+    Presence(BoxPresence),
 }
 
 // ---------------------------------------------------------------------------
@@ -640,6 +877,20 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v["surface"], "lid_inside");
+    }
+
+    #[test]
+    fn share_roles() {
+        for r in BoxRole::SHARED {
+            assert_eq!(BoxRole::parse_shared(r.as_str()), Some(r));
+            assert_eq!(serde_json::to_value(r).unwrap(), r.as_str());
+        }
+        assert_eq!(BoxRole::parse_shared("owner"), None);
+        let may = |r: BoxRole| (r.can_add(), r.can_edit_item(true), r.can_edit_item(false));
+        assert_eq!(may(BoxRole::Viewer), (false, false, false));
+        assert_eq!(may(BoxRole::Contributor), (true, true, false));
+        assert_eq!(may(BoxRole::Editor), (true, true, true));
+        assert_eq!(may(BoxRole::Owner), (true, true, true));
     }
 
     #[test]

@@ -54,6 +54,11 @@ fn start(mut live: ResMut<Live>, api: Res<Api>) {
         let _ = old.try_send(Inbound::Stop);
     }
     let (tx, rx) = async_channel::unbounded();
+    // Don't sit out the wait once there is reason to think it works again.
+    let wake = tx.clone();
+    web::on_return(move || {
+        let _ = wake.try_send(Inbound::Wake);
+    });
     spawn_local(run(rx, tx.clone(), api.reply_sender()));
     live.0 = Some(tx);
 }
@@ -159,15 +164,19 @@ async fn run(
                                 Ok(Inbound::Socket(m, event)) if m == n => match event {
                                     SocketEvent::Open => {
                                         backoff = 1.0;
-                                        if was_connected {
-                                            let _ = replies.send(ApiReply::LiveReconnected).await;
+                                        // The first time too: something may have
+                                        // changed since the boxes were loaded.
+                                        let _ = replies.send(ApiReply::LiveReconnected).await;
+                                        if was_connected && web::is_outdated().await {
+                                            let _ = replies.send(ApiReply::Outdated).await;
                                         }
                                         was_connected = true;
                                     }
                                     SocketEvent::Text(text) => {
                                         match serde_json::from_str::<ServerEvent>(&text) {
                                             Ok(ServerEvent::Hello { client_id }) => {
-                                                web::set_client_id(Some(client_id))
+                                                web::set_client_id(Some(client_id));
+                                                let _ = replies.send(ApiReply::LiveConnected).await;
                                             }
                                             Ok(event) => {
                                                 let _ = replies.send(ApiReply::Live(event)).await;
@@ -185,6 +194,7 @@ async fn run(
                         if stopped {
                             return;
                         }
+                        let _ = replies.send(ApiReply::LiveLost).await;
                     }
                     Err(e) => warn!("could not open the live socket: {e}"),
                 }

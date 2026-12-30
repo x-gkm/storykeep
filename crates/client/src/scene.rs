@@ -3,16 +3,16 @@
 //! old photos and papers inside.
 
 use bevy::asset::RenderAssetUsages;
-use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use storykeep_shared::{Appearance, BoxDims, BoxStyle, Rgba};
 
 use crate::boxes::{deselect_on_table_click, material_from_appearance};
-use crate::camera::{FocusCamera, OrbitCamera};
+use crate::camera::{CameraControl, FocusCamera, OrbitCamera};
 use crate::model::{BoxModel, BoxModels, interior, spawn_model};
 use crate::state::AppState;
+use crate::textures::{cloth_normals, tile_image, wear_cloth};
 use crate::web;
 
 /// The dark of the room (the clear colour; the fog ends up the same, see [`fog_color`]).
@@ -41,23 +41,34 @@ pub const LOGIN_VIEW: FocusCamera = FocusCamera {
     target: Vec3::new(0.0, 0.36, 0.22),
     distance: 3.0,
 };
-/// Where the login card hangs (its top edge): over the open tin, like the art.
-pub const LOGIN_CARD: Vec3 = Vec3::new(0.0, 1.12, -0.3);
 
 pub struct ScenePlugin;
 
 impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
+        trim_shaders(app);
         app.insert_resource(ClearColor(TABLE_COLOR))
             .insert_resource(GlobalAmbientLight {
                 color: Color::srgb(1.0, 0.82, 0.66),
-                brightness: 60.0,
+                brightness: 105.0,
                 ..default()
             })
             .add_systems(Startup, spawn_table)
             .add_systems(OnEnter(AppState::Login), spawn_demo_tin)
             .add_systems(Update, (follow_lamp, fade_far_table, animate_demo_tin, apply_cloth));
     }
+}
+
+/// Swaps Bevy's shadow shader for one without the kinds of shadow not used here, which
+/// take the browser many seconds to compile (see the file). Its loading has only been
+/// asked for at this point; the file is read once the app runs.
+fn trim_shaders(app: &App) {
+    use bevy::asset::io::embedded::EmbeddedAssetRegistry;
+    app.world().resource::<EmbeddedAssetRegistry>().insert_asset(
+        "shadows.wesl".into(),
+        "bevy_pbr/render/shadows.wesl".as_ref(),
+        &include_bytes!("shaders/shadows.wesl")[..],
+    );
 }
 
 #[derive(Component)]
@@ -72,39 +83,19 @@ struct DemoTin {
 /// (`index.html`).
 const TABLECLOTH: &str = "assets/textures/tablecloth.svg";
 /// Pixels the tile is drawn at.
-const CLOTH_PIXELS: u32 = 512;
+const CLOTH_PIXELS: u32 = 1024;
 /// World units one tile covers.
 const CLOTH_TILE: f32 = 1.6;
 /// The tablecloth's colour until its texture has loaded, and the tint over it after
-/// (darkened: the roses should be felt more than seen).
+/// (a little warmer than drawn).
 const CLOTH_LOADING: Color = Color::srgb(0.1, 0.04, 0.04);
-const CLOTH_TINT: Color = Color::srgb(0.62, 0.56, 0.56);
+const CLOTH_TINT: Color = Color::srgb(1.0, 0.95, 0.93);
 
 /// The tablecloth's material, waiting for its texture.
 #[derive(Resource)]
 struct ClothLoading {
     material: Handle<StandardMaterial>,
     pixels: async_channel::Receiver<Result<Vec<u8>, String>>,
-}
-
-fn cloth_image(rgba: Vec<u8>) -> Image {
-    let mut image = Image::new(
-        Extent3d {
-            width: CLOTH_PIXELS,
-            height: CLOTH_PIXELS,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        rgba,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        ..ImageSamplerDescriptor::linear()
-    });
-    image
 }
 
 /// Puts the tablecloth texture on once the browser has drawn it.
@@ -122,9 +113,12 @@ fn apply_cloth(
     };
     commands.remove_resource::<ClothLoading>();
     match result {
-        Ok(rgba) => {
+        Ok(mut rgba) => {
             if let Some(mut m) = materials.get_mut(&loading.material) {
-                m.base_color_texture = Some(images.add(cloth_image(rgba)));
+                let size = CLOTH_PIXELS as usize;
+                wear_cloth(size, &mut rgba);
+                m.normal_map_texture = Some(images.add(cloth_normals(size, &rgba)));
+                m.base_color_texture = Some(images.add(tile_image(size, rgba, true)));
                 m.base_color = CLOTH_TINT;
             }
         }
@@ -151,6 +145,12 @@ fn spawn_table(
             uv[1] *= SIZE / CLOTH_TILE;
         }
     }
+    // For the weave's normal map: U runs along +X and V along +Z.
+    let corners = mesh.count_vertices();
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_TANGENT,
+        vec![[1.0, 0.0, 0.0, -1.0]; corners],
+    );
     let material = materials.add(StandardMaterial {
         base_color: CLOTH_LOADING,
         perceptual_roughness: 0.95,
@@ -175,16 +175,27 @@ fn spawn_table(
         ))
         .observe(deselect_on_table_click);
 
+    // Under the table, never seen: a sheet like the notes and photos, so that the browser
+    // compiles their shader while loading and not when the first box is opened.
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(0.01, 0.01, 0.01))),
+        MeshMaterial3d(materials.add(StandardMaterial::default())),
+        Transform::from_xyz(0.0, -1.0, 0.0),
+        bevy::camera::visibility::NoFrustumCulling,
+        bevy::light::NotShadowCaster,
+        Pickable::IGNORE,
+    ));
+
     // A warm lamp hanging over whatever you look at.
     commands.spawn((
         Lamp,
         SpotLight {
             color: Color::srgb(1.0, 0.93, 0.84),
-            intensity: 1_300_000.0,
+            intensity: 3_300_000.0,
             range: 30.0,
             radius: 0.4,
-            outer_angle: 0.9,
-            inner_angle: 0.25,
+            outer_angle: 0.72,
+            inner_angle: 0.12,
             shadow_maps_enabled: true,
             ..default()
         },
@@ -214,11 +225,24 @@ fn fade_far_table(mut camera: Single<(&OrbitCamera, &mut DistanceFog)>) {
     }
 }
 
-fn follow_lamp(camera: Single<&OrbitCamera>, mut lamp: Single<&mut Transform, With<Lamp>>) {
-    let target = Vec3::new(camera.target.x, 0.0, camera.target.z);
-    let height = 3.0 + camera.distance * 0.8;
-    // Over the viewer's shoulder, wherever they look from.
-    let offset = Quat::from_rotation_y(camera.yaw) * Vec3::new(0.4, height, height * 0.85);
+/// The lamp hangs over the table, to the left and in front. It stays put while something
+/// is moved about under it or the view turns, so that light and shadows belong to the
+/// table; only slowly does it come along to where you look.
+fn follow_lamp(
+    camera: Single<&OrbitCamera>,
+    control: Res<CameraControl>,
+    time: Res<Time>,
+    mut over: Local<Option<Vec3>>,
+    mut lamp: Single<&mut Transform, With<Lamp>>,
+) {
+    let wanted = Vec3::new(camera.target.x, 0.0, camera.target.z);
+    let target = over.get_or_insert(wanted);
+    // A little way off is still well lit.
+    if !control.grabbed && target.distance(wanted) > 1.2 {
+        *target = target.lerp(wanted, 1.0 - (-time.delta_secs() * 1.2).exp());
+    }
+    let target = *target;
+    let offset = Vec3::new(-3.0, 4.9, 2.4);
     let pose = Transform::from_translation(target + offset).looking_at(target, Vec3::Y);
     if **lamp != pose {
         **lamp = pose;
@@ -239,6 +263,9 @@ fn room_radiance(d: Vec3, lamp: bool) -> Vec3 {
     if lamp {
         let to_lamp = Vec3::new(0.1, 1.0, 0.35).normalize();
         c += Vec3::new(1.0, 0.93, 0.84) * (10.0 * (d.dot(to_lamp) - 1.0)).exp() * 1.8;
+        // A dim window behind the viewer, for brass and lacquer to catch.
+        let to_window = Vec3::new(-0.55, 0.35, 1.0).normalize();
+        c += Vec3::new(0.62, 0.66, 0.74) * (14.0 * (d.dot(to_window) - 1.0)).exp();
     }
     c
 }

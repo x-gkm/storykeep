@@ -17,10 +17,12 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use storykeep_shared::{BoxDims, BoxItem, ItemContent, ItemSurface, ItemTransform, MemoryBox};
 use uuid::Uuid;
 
+use crate::lang::tf;
+use crate::map;
 use crate::api::Api;
 use crate::boxes::{BoxBody, BoxEntities, BoxRoot, approach};
 use crate::camera::{CameraControl, CameraInput, OrbitCamera};
-use crate::images::ImageCache;
+use crate::images::{ImageCache, Source};
 use crate::model::interior;
 use crate::state::{AppState, OpenBox, Room, Selection, Toasts};
 use crate::surfaces::Face;
@@ -296,7 +298,6 @@ fn sync_cards(
     selection: Res<Selection>,
     room: Res<Room>,
     mut images: ResMut<ImageCache>,
-    api: Res<Api>,
     mut cards: ResMut<Cards>,
     mut notes: ResMut<NoteTextures>,
     mut image_assets: ResMut<Assets<Image>>,
@@ -372,13 +373,30 @@ fn sync_cards(
         let area = interior(b.style);
         for item in items {
             let (face, key) = match &item.content {
+                ItemContent::Place { lat, lon, .. } => {
+                    let id = map::place_key(*lat, *lon);
+                    ImageCache::load_from(&mut images, id, || Source::Map {
+                        lat: *lat,
+                        lon: *lon,
+                    });
+                    let ready = images.ready(id);
+                    let texture = ready.map(|r| r.bevy.clone());
+                    let key = hash_of((id, texture.is_some(), area.x.to_bits()));
+                    let aspect = 4.0 / 3.0;
+                    (Look::Photo { texture, aspect }, key)
+                }
                 ItemContent::Note { title, body } => {
-                    let key = hash_of((title, body, area.x.to_bits()));
+                    let opens = item
+                        .seal
+                        .filter(|s| s.is_shut())
+                        .map(|s| tf("Opens on {}", &[&web::local_text(s.opens_at)]));
+                    let key = hash_of((title, body, &opens, area.x.to_bits()));
                     let texture = note_texture(
                         item.id,
-                        hash_of((title, body)),
+                        hash_of((title, body, &opens)),
                         title,
                         body,
+                        opens.as_deref(),
                         &mut notes,
                         &mut image_assets,
                         &mut toasts,
@@ -386,7 +404,7 @@ fn sync_cards(
                     (Look::Note { texture }, key)
                 }
                 ItemContent::Image { image, .. } => {
-                    ImageCache::load(&mut images, image, &api);
+                    ImageCache::load(&mut images, image);
                     let ready = images.ready(image.id);
                     let texture = ready.map(|r| r.bevy.clone());
                     let aspect = ready.map_or(1.0, |r| r.size[0] as f32 / r.size[1].max(1) as f32);
@@ -421,16 +439,16 @@ fn sync_cards(
     }
 }
 
-/// The items each box shows: everything in the open box, what lies on the lid of the
-/// others.
+/// The items the box on the table shows: everything in it while open, else what lies on
+/// its lid.
 fn on_show<'a>(
     open: &'a OpenBox,
     selection: &Selection,
     room: &'a Room,
 ) -> Vec<(&'a MemoryBox, &'a [BoxItem])> {
     let open_box = shown(open, selection, room);
-    room.boxes
-        .iter()
+    room.on_table()
+        .into_iter()
         .map(|b| match open_box {
             Some((o, items)) if o.id == b.id => (b, items),
             _ => (b, b.on_lid.as_slice()),
@@ -468,6 +486,8 @@ fn note_texture(
     key: u64,
     title: &str,
     body: &str,
+    // A sealed letter: what its envelope says about when.
+    opens: Option<&str>,
     notes: &mut NoteTextures,
     images: &mut Assets<Image>,
     toasts: &mut Toasts,
@@ -477,7 +497,11 @@ fn note_texture(
     {
         return Some(handle.clone());
     }
-    match web::render_note(title, body) {
+    let drawn = match opens {
+        Some(opens) => web::render_envelope(title, opens),
+        None => web::render_note(title, body),
+    };
+    match drawn {
         Ok(rgba) => {
             let (w, h) = web::NOTE_TEXTURE;
             let handle = images.add(Image::new(
@@ -495,7 +519,7 @@ fn note_texture(
             Some(handle)
         }
         Err(e) => {
-            toasts.error(format!("Could not draw a note: {e}"));
+            toasts.error(crate::lang::tf("Could not draw a note: {}", &[&e]));
             None
         }
     }
@@ -753,11 +777,16 @@ fn pose_cards(
         } else {
             Visibility::Hidden
         };
-        for part in [card.outline, card.knob] {
+        let knob = if b.role.can_add() {
+            marks
+        } else {
+            Visibility::Hidden
+        };
+        for (part, vis) in [(card.outline, marks), (card.knob, knob)] {
             if let Ok(mut v) = parts.get_mut(part)
-                && *v != marks
+                && *v != vis
             {
-                *v = marks;
+                *v = vis;
             }
         }
         // Only the open box's contents can be picked up; on a shut box the pointer goes
@@ -953,6 +982,10 @@ fn start_grab(
     ) else {
         return;
     };
+    // Whoever may only look can pick things up to read them, but not move them.
+    if !b.role.can_add() {
+        return;
+    }
     let area = face_area(b, start.surface);
     // Where it is shown (it may be shrunk to fit its face).
     let shown = fit_in_box(start, card.size, area);
@@ -1046,6 +1079,11 @@ pub fn pointer(
     touch.take().map(|t| t.position())
 }
 
+/// Two fingers down: that is for the camera (zoom, turn), whatever is under them.
+pub fn pinching(touches: &bevy::input::touch::Touches) -> bool {
+    touches.iter().nth(1).is_some()
+}
+
 /// Grabbing the item in hand, by its knob corner (turn and resize) or anywhere on it
 /// (move). Worked out from the point under the pointer on the card's face rather than
 /// by picking the small knob, so it is forgiving.
@@ -1062,7 +1100,7 @@ fn grab_selected(
     mut grab: ResMut<Grab>,
     mut control: ResMut<CameraControl>,
 ) {
-    if ui.over_ui || grab.active.is_some() {
+    if ui.over_ui || grab.active.is_some() || pinching(&touches) {
         return;
     }
     let Some(screen) = pointer(&buttons, &touches, &window, true) else {
@@ -1093,7 +1131,13 @@ fn grab_selected(
     // The pointer in the card's own (unrotated, unscaled) frame.
     let local = rotate(hit - center, -t.rotation) / t.scale;
     let corner = card.size * 0.5;
-    let near_knob = (local - corner).length() * t.scale < 0.06;
+    // Fingers are wider than a mouse pointer.
+    let reach = if touches.iter().next().is_some() {
+        0.12
+    } else {
+        0.06
+    };
+    let near_knob = (local - corner).length() * t.scale < reach;
     let on_card = local.x.abs() <= corner.x && local.y.abs() <= corner.y;
     if near_knob || on_card {
         start_grab(
@@ -1217,7 +1261,7 @@ fn drag_held(
 }
 
 /// Ends a grab: saves where the item ended up.
-fn finish_grab(grab: &mut Grab, open: &OpenBox, control: &mut CameraControl, api: &Api) {
+fn finish_grab(grab: &mut Grab, open: &mut OpenBox, control: &mut CameraControl, api: &Api) {
     control.grabbed = false;
     let Some(g) = grab.active.take() else {
         return;
@@ -1230,24 +1274,23 @@ fn finish_grab(grab: &mut Grab, open: &OpenBox, control: &mut CameraControl, api
         .and_then(|d| d.items.iter().find(|i| i.id == g.item_id))
         .and_then(|i| i.transform)
     {
+        *open.moving.entry(g.item_id).or_default() += 1;
         api.place_item(g.box_id, g.item_id, &t);
     }
 }
 
-/// Lets go once the mouse button / finger is released.
+/// Lets go once the mouse button / finger is released, or a second finger comes down.
 fn release_grab(
     buttons: Res<ButtonInput<MouseButton>>,
     touches: Res<bevy::input::touch::Touches>,
     mut grab: ResMut<Grab>,
-    open: Res<OpenBox>,
+    mut open: ResMut<OpenBox>,
     mut control: ResMut<CameraControl>,
     api: Res<Api>,
 ) {
-    if grab.active.is_some()
-        && !buttons.pressed(MouseButton::Left)
-        && touches.iter().next().is_none()
-    {
-        finish_grab(&mut grab, &open, &mut control, &api);
+    let held = buttons.pressed(MouseButton::Left) || touches.iter().next().is_some();
+    if grab.active.is_some() && (!held || pinching(&touches)) {
+        finish_grab(&mut grab, &mut open, &mut control, &api);
     }
 }
 
@@ -1255,6 +1298,7 @@ fn release_grab(
 fn place_items(mut requests: MessageReader<PlaceItem>, mut open: ResMut<OpenBox>, api: Res<Api>) {
     for r in requests.read() {
         set_local_transform(&mut open, r.box_id, r.item_id, r.transform);
+        *open.moving.entry(r.item_id).or_default() += 1;
         api.place_item(r.box_id, r.item_id, &r.transform);
     }
 }
