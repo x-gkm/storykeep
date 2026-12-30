@@ -4,9 +4,7 @@ Son güncelleme: 30 Aralık 2026. Tik (`[x]`) = yapıldı ve denendi. Boş (`[ ]
 
 ## Sırada (daha yapılmadı)
 
-- [ ] Pull request'in (#1) Gökmen tarafından incelenmesi ve `main`'e birleştirilmesi
-- [ ] Supabase projesi: Data API kapalı, bağlantı adresi ve S3 anahtarı (adımlar `docs/deploy.md`)
-- [ ] Render'da Blueprint ile kurulum ve canlı adresin kontrolü
+- [ ] Canlıya alma (Gökmen yapacak): Supabase + Render, adımlar `docs/deploy.md`
 - [ ] Canlı veritabanı için düzenli yedekleme
 - [ ] Gerçek telefonda deneme: akıcılık, not yazarken klavye, iki parmak hareketleri, "Bulunduğum yer"
 - [ ] iPhone / Safari'de deneme
@@ -18,7 +16,7 @@ Son güncelleme: 30 Aralık 2026. Tik (`[x]`) = yapıldı ve denendi. Boş (`[ ]
 - [x] PostgreSQL kuruldu (Docker ile, veriler kalıcı)
 - [x] Dosya deposu (SeaweedFS), HTTPS proxy ve uygulama tek komutla açılıyor (`docker compose up -d`)
 - [x] Yerel adres uyarısız açılıyor: http://localhost:3030
-- [x] GitHub'a SSH ile bağlanıldı, dal gönderildi, pull request açıldı (#1)
+- [x] GitHub'a SSH ile bağlanıldı, dal gönderildi, pull request (#1) `main`'e birleştirildi
 - [x] `Dockerfile` ile sıfırdan tam derleme (Render da bunu kullanacak)
 - [x] GitHub'da otomatik testler (CI) çalışıyor
 - [x] Deneme hesapları: `esra_demo`, `gokmen_demo`
@@ -49,6 +47,10 @@ Son güncelleme: 30 Aralık 2026. Tik (`[x]`) = yapıldı ve denendi. Boş (`[ ]
 
 ## 5. Görüntü ve dil
 
+- [x] Yazılar koyu ve daha büyük, pasif düğmeler de okunuyor
+- [x] Kartlar sade: tek form (Not / Fotoğraf / Yer), az kullanılanlar "⋯" menüsünde, yüzde göstergesi yok
+- [x] Konum formu sade: arama ve harita, ad alanı ancak yer işaretlenince
+- [x] Menü ve arkadaşlar kartı elindeki kartın üstüne binmiyor; dışarı tıklayınca menü kapanıyor
 - [x] Budaklı ahşap, eskimiş teneke, sade kadife iç, yıpranmış örtü, eski pirinç
 - [x] Aydınlatılmış masa, masaya bağlı ışık ve gölge
 - [x] Kutu adı ve "1 / 3" etiketi koyu deri ve pirinç görünümünde

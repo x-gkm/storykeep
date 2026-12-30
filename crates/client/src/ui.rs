@@ -71,6 +71,12 @@ fn switch_box(room: &mut Room, selection: &mut Selection, id: Uuid) {
 }
 
 impl UiToggles {
+    /// The menu or the friends card is over the left of the screen, where the card of the item
+    /// in hand would be: that one steps aside.
+    pub fn cover_left(&self) -> bool {
+        self.menu_open || self.people_open
+    }
+
     pub fn toggle_menu(&mut self) {
         self.menu_open = !self.menu_open;
     }
@@ -125,9 +131,9 @@ pub mod palette {
     pub const PAPER: Color32 = Color32::from_rgb(246, 239, 226);
     pub const PAPER_EDGE: Color32 = Color32::from_rgb(214, 196, 166);
     pub const FIELD: Color32 = Color32::from_rgb(255, 252, 246);
-    pub const FIELD_EDGE: Color32 = Color32::from_rgb(208, 192, 166);
-    pub const INK: Color32 = Color32::from_rgb(52, 38, 30);
-    pub const MUTED: Color32 = Color32::from_rgb(105, 88, 72);
+    pub const FIELD_EDGE: Color32 = Color32::from_rgb(182, 159, 126);
+    pub const INK: Color32 = Color32::from_rgb(34, 21, 14);
+    pub const MUTED: Color32 = Color32::from_rgb(78, 58, 43);
     /// Lacquer red of primary buttons.
     pub const ACCENT: Color32 = Color32::from_rgb(140, 38, 26);
     pub const ACCENT_TEXT: Color32 = Color32::from_rgb(252, 240, 226);
@@ -188,6 +194,12 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.extreme_bg_color = palette::FIELD;
     visuals.faint_bg_color = egui::Color32::from_rgb(238, 228, 210);
     visuals.override_text_color = Some(palette::INK);
+    // Hints in empty fields.
+    visuals.weak_text_color = Some(egui::Color32::from_rgb(112, 92, 74));
+    visuals.disabled_alpha = 0.75;
+    // Lato's strokes are thin: inked a little fuller, they don't turn grey on the paper.
+    visuals.text_options.color_transfer_function =
+        egui::epaint::FontColorTransferFunction::TwoCoverageMinusCoverageSq;
     visuals.hyperlink_color = palette::ACCENT;
     visuals.selection.bg_fill = egui::Color32::from_rgb(226, 196, 160);
     visuals.selection.stroke = Stroke::new(1.0, palette::INK);
@@ -232,14 +244,14 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
         style.text_styles = [
             (TextStyle::Heading, FontId::new(26.0, heading_family())),
-            (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(15.5, FontFamily::Proportional)),
             (
                 TextStyle::Button,
-                FontId::new(14.0, FontFamily::Proportional),
+                FontId::new(15.0, FontFamily::Proportional),
             ),
             (
                 TextStyle::Small,
-                FontId::new(12.5, FontFamily::Proportional),
+                FontId::new(13.5, FontFamily::Proportional),
             ),
             (
                 TextStyle::Monospace,
@@ -281,9 +293,9 @@ pub fn small_caps(ui: &mut egui::Ui, text: &str) {
         &lang::uppercase(text),
         0.0,
         egui::TextFormat {
-            font_id: egui::FontId::proportional(11.0),
+            font_id: egui::FontId::proportional(12.0),
             color: palette::MUTED,
-            extra_letter_spacing: 1.6,
+            extra_letter_spacing: 1.2,
             ..default()
         },
     );
@@ -351,7 +363,55 @@ pub fn leather(radius: u8) -> egui::Frame {
 
 /// Field label above an input.
 pub fn field_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).size(13.0).color(palette::INK));
+    ui.label(egui::RichText::new(text).size(14.5).color(palette::INK));
+}
+
+/// A [`primary_button`], or a plain one that can still be read while there is nothing to do.
+pub fn primary_when(ui: &mut egui::Ui, ready: bool, text: &str) -> egui::Response {
+    let button = if ready {
+        primary_button(text)
+    } else {
+        egui::Button::new(muted(text)).min_size(egui::vec2(0.0, 30.0))
+    };
+    ui.add_enabled(ready, button)
+}
+
+/// One of a row of choices: the chosen one is underlined.
+pub fn choice(ui: &mut egui::Ui, chosen: bool, text: &str) -> bool {
+    let text = if chosen {
+        egui::RichText::new(text).color(palette::ACCENT)
+    } else {
+        muted(text)
+    };
+    let r = ui.add(egui::Button::new(text).frame(false));
+    if chosen || r.hovered() {
+        let line = if chosen { palette::ACCENT } else { palette::FIELD_EDGE };
+        ui.painter()
+            .hline(r.rect.x_range(), r.rect.bottom() - 1.0, egui::Stroke::new(1.5, line));
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// Three dots, and behind them what is seldom needed.
+pub fn more_menu(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(30.0, 24.0), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t("More")));
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r));
+    if open || r.hovered() || r.has_focus() {
+        ui.painter()
+            .rect_filled(rect, 5.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    for x in [-6.0, 0.0, 6.0] {
+        ui.painter()
+            .circle_filled(rect.center() + egui::vec2(x, 0.0), 1.8, palette::INK);
+    }
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // Leftwards: past the card's right edge there is nothing to draw on.
+    let menu = egui::Popup::menu(&r).align(egui::RectAlign::BOTTOM_END);
+    menu.show(|ui| {
+        ui.set_width(210.0);
+        add(ui);
+    });
 }
 
 /// Muted secondary text.
@@ -396,6 +456,7 @@ fn end_frame(
         Option<&PanelContext>,
     )>,
     panels: Res<Panels>,
+    toggles: Res<UiToggles>,
     mut pointer: ResMut<UiPointer>,
 ) {
     // One query for all contexts: `EguiContexts` would conflict with a second one.
@@ -427,7 +488,8 @@ fn end_frame(
         ctx.layer_id_at(pos)
             .is_some_and(|l| l.order != egui::Order::Background)
     }) || ctx.egui_is_using_pointer();
-    let over_ui = over_screen_ui || panel_captures;
+    // With the menu open, a click elsewhere only shuts it.
+    let over_ui = over_screen_ui || panel_captures || toggles.menu_open;
     let wants_keyboard = ctx.egui_wants_keyboard_input() || panel_keyboard;
     let next = UiPointer {
         over_ui,
@@ -453,10 +515,12 @@ fn logo_and_menu(
     mut toggles: ResMut<UiToggles>,
     mut account: ResMut<Account>,
     api: Res<Api>,
+    pointer: (Res<ButtonInput<MouseButton>>, Res<Touches>, Single<&Window>),
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     let in_room = *state.get() == AppState::Room;
-    egui::Area::new(egui::Id::new("logo"))
+    let was_open = toggles.menu_open;
+    let area = egui::Area::new(egui::Id::new("logo"))
         .anchor(egui::Align2::LEFT_TOP, egui::vec2(26.0, 14.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
@@ -523,7 +587,7 @@ fn logo_and_menu(
                     color: egui::Color32::from_black_alpha(90),
                 })
                 .show(ui, |ui| {
-                    ui.set_min_width(170.0);
+                    ui.set_min_width(200.0);
                     if let Some(me) = &session.me {
                         small_caps(ui, &tf("Keeper {}", &[&me.display_name]));
                         ui.add_space(2.0);
@@ -592,6 +656,21 @@ fn logo_and_menu(
                     }
                 });
         });
+    // A click anywhere else shuts the menu (on release: until then the click is the menu's,
+    // see `end_frame`).
+    let (mouse, touches, window) = pointer;
+    let released = touches
+        .iter_just_released()
+        .map(|t| t.position())
+        .chain(
+            window
+                .cursor_position()
+                .filter(|_| mouse.just_released(MouseButton::Left)),
+        )
+        .any(|p| !area.response.rect.contains(egui::pos2(p.x, p.y)));
+    if was_open && released {
+        toggles.menu_open = false;
+    }
     if room.loading && in_room {
         egui::Area::new(egui::Id::new("loading"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 20.0))
