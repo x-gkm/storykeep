@@ -755,6 +755,19 @@ pub struct EventTicket {
     pub ticket: String,
 }
 
+/// `POST /api/me/password`. Signs the user out everywhere else.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current: String,
+    pub new: String,
+}
+
+/// `DELETE /api/me`: the account and everything of it, for good.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteAccountRequest {
+    pub password: String,
+}
+
 /// `PUT /api/presence`: the box open in this tab, if any (the tab is the event socket
 /// named by [`CLIENT_ID_HEADER`]; closing it takes the user out of the box).
 #[derive(Debug, Clone, Serialize, Deserialize)]

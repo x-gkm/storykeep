@@ -6,7 +6,7 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use storykeep_shared::{CLIENT_ID_HEADER, SESSION_COOKIE};
 use uuid::Uuid;
 use warp::{Filter, Rejection};
@@ -78,6 +78,21 @@ pub async fn delete(db: &PgPool, token_hash: &[u8]) -> AppResult<()> {
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Ends every session of the user but the one with token hash `keep`; returns the ended ones.
+pub async fn delete_others(
+    db: impl PgExecutor<'_>,
+    user: Uuid,
+    keep: &[u8],
+) -> AppResult<Vec<Vec<u8>>> {
+    Ok(sqlx::query_scalar!(
+        "DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2 RETURNING token_hash",
+        user,
+        keep
+    )
+    .fetch_all(db)
+    .await?)
 }
 
 /// Looks up a session by raw token, sliding its expiry if due.

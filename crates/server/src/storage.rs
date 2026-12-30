@@ -8,11 +8,15 @@ use aws_sdk_s3::{
         ResponseChecksumValidation,
     },
     error::SdkError,
-    primitives::ByteStream,
+    primitives::{ByteStream, ByteStreamError},
 };
 use bytes::Bytes;
+use tokio::sync::mpsc;
 
 use crate::config::S3Config;
+
+/// Part of an object being read.
+pub type Piece = Result<Bytes, ByteStreamError>;
 
 #[derive(Clone, Debug)]
 pub struct Storage {
@@ -92,7 +96,8 @@ impl Storage {
         Ok(())
     }
 
-    pub async fn get(&self, key: &str) -> Result<Bytes> {
+    /// The object piece by piece as it arrives (a few in memory at a time), and its size.
+    pub async fn get(&self, key: &str) -> Result<(Option<u64>, mpsc::Receiver<Piece>)> {
         let out = self
             .client
             .get_object()
@@ -101,12 +106,22 @@ impl Storage {
             .send()
             .await
             .with_context(|| format!("getting object {key}"))?;
-        let data = out
-            .body
-            .collect()
-            .await
-            .with_context(|| format!("reading object {key}"))?;
-        Ok(data.into_bytes())
+        let size = out.content_length().and_then(|n| n.try_into().ok());
+        let (tx, rx) = mpsc::channel(4);
+        let mut body = out.body;
+        let key = key.to_owned();
+        tokio::spawn(async move {
+            while let Some(piece) = body.next().await {
+                if let Err(e) = &piece {
+                    tracing::warn!(error = ?e, key, "reading object failed");
+                }
+                // Nobody is listening any more: the browser went away.
+                if tx.send(piece).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((size, rx))
     }
 
     pub async fn delete(&self, key: &str) -> Result<()> {

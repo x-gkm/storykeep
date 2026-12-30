@@ -20,6 +20,15 @@ pub enum Client {
     Embedded,
 }
 
+/// The page itself, to read its scripts from.
+pub fn index_html(client: &Client) -> Option<String> {
+    match client {
+        Client::Dir(dir) => std::fs::read_to_string(dir.join("index.html")).ok(),
+        #[cfg(feature = "bundle")]
+        Client::Embedded => embedded::index_html(),
+    }
+}
+
 /// The SPA shell must be revalidated so new deploys are picked up.
 fn no_cache(mut r: Response) -> Response {
     r.headers_mut()
@@ -40,9 +49,13 @@ pub fn routes(client: Client) -> BoxedFilter<(Response,)> {
         Client::Embedded => warp::get()
             .and(warp::path::tail())
             .and(warp::header::optional::<String>("if-none-match"))
-            .map(|tail: warp::path::Tail, etag: Option<String>| {
-                embedded::serve(tail.as_str(), etag.as_deref())
-            })
+            .and(warp::header::optional::<String>("accept-encoding"))
+            .map(
+                |tail: warp::path::Tail, etag: Option<String>, accepts: Option<String>| {
+                    let gzip = accepts.is_some_and(|a| a.contains("gzip"));
+                    embedded::serve(tail.as_str(), etag.as_deref(), gzip)
+                },
+            )
             .boxed(),
     }
 }
@@ -66,16 +79,34 @@ mod embedded {
         Dist::get("index.html").is_some()
     }
 
+    pub fn index_html() -> Option<String> {
+        String::from_utf8(Dist::get("index.html")?.data.into_owned()).ok()
+    }
+
     /// `path` is the request path without its leading `/`. Unknown paths get the SPA
     /// shell, like the directory variant.
-    pub fn serve(path: &str, if_none_match: Option<&str>) -> Response {
+    pub fn serve(path: &str, if_none_match: Option<&str>, gzip: bool) -> Response {
         let path = if path.is_empty() || path.ends_with('/') {
             Cow::Owned(format!("{path}index.html"))
         } else {
             Cow::Borrowed(path)
         };
+        // The large files come compressed by the build (`Trunk.toml`).
+        if gzip
+            && let Some(small) = Dist::get(&format!("{path}.gz"))
+            && let Some(file) = Dist::get(&path)
+        {
+            let mut r = reply(small, if_none_match);
+            let h = r.headers_mut();
+            if let Ok(v) = HeaderValue::from_str(file.metadata.mimetype()) {
+                h.insert(header::CONTENT_TYPE, v);
+            }
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+            return forever(&path, r);
+        }
         match Dist::get(&path) {
-            Some(file) if path != "index.html" => reply(file, if_none_match),
+            Some(file) if path != "index.html" => forever(&path, reply(file, if_none_match)),
             _ => match Dist::get("index.html") {
                 Some(index) => super::no_cache(reply(index, if_none_match)),
                 None => {
@@ -85,6 +116,17 @@ mod embedded {
                 }
             },
         }
+    }
+
+    /// The program's files carry a hash of what is in them in their names.
+    fn forever(path: &str, mut r: Response) -> Response {
+        if path.starts_with("storykeep-client-") {
+            r.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        }
+        r
     }
 
     fn reply(file: EmbeddedFile, if_none_match: Option<&str>) -> Response {

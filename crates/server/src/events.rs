@@ -11,13 +11,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use storykeep_shared::ServerEvent;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use uuid::Uuid;
 
 use crate::auth::session::generate_token;
 
 /// How long a ticket stays good for opening a socket.
 const TICKET_TTL: Duration = Duration::from_secs(30);
+/// Events waiting to go out on one socket. One that falls further behind is closed: its
+/// client reconnects and fetches everything again.
+const QUEUE: usize = 256;
 
 /// One open socket.
 #[derive(Debug)]
@@ -25,7 +28,7 @@ struct Subscriber {
     client_id: Uuid,
     /// The session it was opened with (closed when that session ends).
     token_hash: Vec<u8>,
-    tx: mpsc::UnboundedSender<Arc<str>>,
+    tx: mpsc::Sender<Arc<str>>,
 }
 
 /// Who a ticket opens a socket for.
@@ -90,9 +93,9 @@ impl Events {
         &self,
         user_id: Uuid,
         token_hash: Vec<u8>,
-    ) -> (Uuid, mpsc::UnboundedReceiver<Arc<str>>) {
+    ) -> (Uuid, mpsc::Receiver<Arc<str>>) {
         let client_id = Uuid::new_v4();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(QUEUE);
         self.lock()
             .by_user
             .entry(user_id)
@@ -172,14 +175,17 @@ impl Events {
             }
         };
         let users: HashSet<Uuid> = users.into_iter().collect();
-        let inner = self.lock();
+        let mut inner = self.lock();
         for user in users {
-            for s in inner.by_user.get(&user).into_iter().flatten() {
-                if Some(s.client_id) != except {
-                    // A closed socket is cleaned up by its own task.
-                    let _ = s.tx.send(json.clone());
-                }
-            }
+            let Some(subs) = inner.by_user.get_mut(&user) else {
+                continue;
+            };
+            // Dropping the sender ends the socket's task. (One closed already is cleaned
+            // up by its own.)
+            subs.retain(|s| {
+                Some(s.client_id) == except
+                    || !matches!(s.tx.try_send(json.clone()), Err(TrySendError::Full(_)))
+            });
         }
     }
 }
@@ -199,6 +205,25 @@ mod tests {
         assert!(rx1.try_recv().is_err());
         assert_eq!(&*rx2.try_recv().unwrap(), r#"{"type":"boxes"}"#);
         assert!(rx_bob.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_socket_that_falls_behind_is_closed() {
+        let events = Events::default();
+        let user = Uuid::new_v4();
+        let (_, mut slow) = events.subscribe(user, vec![1]);
+        let (_, mut fine) = events.subscribe(user, vec![2]);
+        for _ in 0..=QUEUE {
+            events.publish([user], &ServerEvent::Boxes, None);
+            assert!(fine.try_recv().is_ok());
+        }
+        for _ in 0..QUEUE {
+            assert!(slow.try_recv().is_ok());
+        }
+        assert_eq!(
+            slow.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
     }
 
     #[test]

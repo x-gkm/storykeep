@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use storykeep_server::{
-    AppState, app, config::Config, routes::static_files::Client, spawn_background_tasks,
+    AppState, account, app, config::Config, routes::static_files::Client, spawn_background_tasks,
+    state::connect_db,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -14,6 +15,19 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| EnvFilter::new("info,storykeep_server=debug")),
         )
         .init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {}
+        ["reset-password", username] => {
+            let url = std::env::var("DATABASE_URL").context("DATABASE_URL is not set")?;
+            let db = connect_db(&url, 1).await?;
+            let new = account::reset_password(&db, username).await?;
+            println!("New password of {username}: {new}");
+            return Ok(());
+        }
+        _ => bail!("usage: storykeep-server [reset-password <username>]"),
+    }
 
     let config = Config::from_env()?;
     let state = AppState::init(&config).await?;

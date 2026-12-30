@@ -2,13 +2,19 @@
 
 use serde::Deserialize;
 use sqlx::PgPool;
-use storykeep_shared::{Me, PublicUser, ServerEvent, UpdateMeRequest};
+use storykeep_shared::{
+    ChangePasswordRequest, DeleteAccountRequest, Me, PublicUser, ServerEvent, UpdateMeRequest,
+};
 use uuid::Uuid;
 use warp::{Filter, filters::BoxedFilter, reply::Response};
 
-use super::{json, json_body, run, with_cookie, with_state};
+use super::{json, json_body, no_content, run, with_cookie, with_state};
 use crate::{
-    auth::{Session, auth, csrf, session::session_cookie},
+    account,
+    auth::{
+        Session, auth, csrf, password,
+        session::{self, session_cookie},
+    },
     error::{AppError, AppResult, is_unique_violation},
     limit,
     state::AppState,
@@ -32,6 +38,7 @@ pub async fn load_me(db: &PgPool, id: Uuid) -> AppResult<Me> {
 }
 
 pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
+    let more = state.clone();
     let get_me = warp::path!("me")
         .and(warp::get())
         .and(with_state(state.clone()))
@@ -53,7 +60,93 @@ pub fn routes(state: AppState) -> BoxedFilter<(Response,)> {
         .and(warp::query::<FindQuery>())
         .and_then(|s, sess, q| run(find_user(s, sess, q)));
 
-    get_me.or(patch_me).unify().or(find).unify().boxed()
+    let password = warp::path!("me" / "password")
+        .and(warp::post())
+        .and(csrf())
+        .and(with_state(more.clone()))
+        .and(auth(more.clone()))
+        .and(json_body())
+        .and_then(|s, sess, body| run(change_password(s, sess, body)));
+
+    let sign_out = warp::path!("me" / "sessions")
+        .and(warp::delete())
+        .and(csrf())
+        .and(with_state(more.clone()))
+        .and(auth(more.clone()))
+        .and_then(|s, sess| run(end_other_sessions(s, sess)));
+
+    let delete = warp::path!("me")
+        .and(warp::delete())
+        .and(csrf())
+        .and(with_state(more.clone()))
+        .and(auth(more))
+        .and(json_body())
+        .and_then(|s, sess, body| run(delete_me(s, sess, body)));
+
+    get_me
+        .or(patch_me)
+        .unify()
+        .or(password)
+        .unify()
+        .or(sign_out)
+        .unify()
+        .or(delete)
+        .unify()
+        .or(find)
+        .unify()
+        .boxed()
+}
+
+/// Fails unless `given` is the caller's password.
+async fn check_password(state: &AppState, user: Uuid, given: String) -> AppResult<()> {
+    let key = user.to_string();
+    state.limiter.check(limit::PASSWORD, &key)?;
+    let hash = sqlx::query_scalar!("SELECT password_hash FROM users WHERE id = $1", user)
+        .fetch_optional(&state.db)
+        .await?;
+    if !password::verify(given, hash).await? {
+        // Not 401: the session is fine.
+        return Err(AppError::forbidden("that is not your password"));
+    }
+    state.limiter.reset(limit::PASSWORD, &key);
+    Ok(())
+}
+
+async fn change_password(
+    state: AppState,
+    sess: Session,
+    req: ChangePasswordRequest,
+) -> AppResult<Response> {
+    validate::password(&req.new)?;
+    check_password(&state, sess.user_id, req.current).await?;
+    for ended in account::set_password(&state.db, sess.user_id, req.new, &sess.token_hash).await? {
+        state.events.end_session(&ended);
+    }
+    Ok(no_content())
+}
+
+async fn end_other_sessions(state: AppState, sess: Session) -> AppResult<Response> {
+    for ended in session::delete_others(&state.db, sess.user_id, &sess.token_hash).await? {
+        state.events.end_session(&ended);
+    }
+    Ok(no_content())
+}
+
+async fn delete_me(
+    state: AppState,
+    sess: Session,
+    req: DeleteAccountRequest,
+) -> AppResult<Response> {
+    check_password(&state, sess.user_id, req.password).await?;
+    let others = who_sees(&state.db, sess.user_id).await?;
+    account::delete(&state, sess.user_id).await?;
+    for event in [ServerEvent::Connections, ServerEvent::Boxes] {
+        state.events.publish(others.iter().copied(), &event, None);
+    }
+    Ok(with_cookie(
+        no_content(),
+        &session::clear_cookie(state.cookie_secure),
+    ))
 }
 
 /// Returns the caller and re-issues the cookie so its Max-Age slides along

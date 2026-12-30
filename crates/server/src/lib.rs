@@ -5,10 +5,12 @@
 //! `validate` (input limits), `error` (`ApiError` mapping), `events` (live updates over
 //! WebSockets), `limit` (rate limits).
 
+pub mod account;
 pub mod auth;
 pub mod config;
 pub mod error;
 pub mod events;
+pub mod headers;
 pub mod limit;
 pub mod routes;
 pub mod state;

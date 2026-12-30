@@ -32,6 +32,8 @@ const HOUR: Duration = Duration::from_secs(60 * 60);
 pub const LOGIN_ACCOUNT: Limit = Limit::new("login-account", 10, QUARTER);
 /// Logins from one address, whatever the account.
 pub const LOGIN_ADDRESS: Limit = Limit::new("login-address", 100, QUARTER);
+/// Times one user is asked for their password again (changing it, deleting the account).
+pub const PASSWORD: Limit = Limit::new("password", 10, QUARTER);
 /// Accounts made from one address.
 pub const REGISTER: Limit = Limit::new("register", 30, HOUR);
 /// Find names one user tries, looking people up or asking to connect.

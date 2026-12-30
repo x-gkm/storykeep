@@ -2147,3 +2147,110 @@ async fn photos_have_a_limit_per_user_and_deleting_for_good_frees_it() {
     assert_eq!(left, 0);
     assert_ne!(owner_me.id, their_item.author.id);
 }
+
+#[tokio::test]
+async fn passwords_sessions_and_deleting_the_account() {
+    use StatusCode as S;
+    let Some(state) = setup_state().await else {
+        return;
+    };
+    let api = api(state.clone());
+    let (mut owner, owner_me, mut friend, friend_me, b) = shared_box(&api, "contributor").await;
+    let login = async |password: &str| {
+        let mut c = Client::anon(&api);
+        let r = c
+            .post(
+                "/api/auth/login",
+                &json!({"username": owner_me.username, "password": password}),
+            )
+            .await;
+        (c, r.status)
+    };
+    let (mut other, status) = login("correct horse").await;
+    assert_eq!(status, S::OK);
+
+    let change = |current: &str, new: &str| json!({"current": current, "new": new});
+    owner
+        .post("/api/me/password", &change("wrong", "battery staple"))
+        .await
+        .expect(S::FORBIDDEN);
+    owner
+        .post("/api/me/password", &change("correct horse", "short"))
+        .await
+        .expect(S::BAD_REQUEST);
+    other.get("/api/me").await.expect(S::OK);
+    owner
+        .post(
+            "/api/me/password",
+            &change("correct horse", "battery staple"),
+        )
+        .await
+        .expect(S::NO_CONTENT);
+    // Signed out everywhere else, not here.
+    other.get("/api/me").await.expect(S::UNAUTHORIZED);
+    owner.get("/api/me").await.expect(S::OK);
+    assert_eq!(login("correct horse").await.1, S::UNAUTHORIZED);
+
+    let (mut other, _) = login("battery staple").await;
+    owner
+        .empty("DELETE", "/api/me/sessions")
+        .await
+        .expect(S::NO_CONTENT);
+    other.get("/api/me").await.expect(S::UNAUTHORIZED);
+    owner.get("/api/me").await.expect(S::OK);
+
+    // By whoever runs the server.
+    let new = storykeep_server::account::reset_password(&state.db, &owner_me.username)
+        .await
+        .unwrap();
+    owner.get("/api/me").await.expect(S::UNAUTHORIZED);
+    let (mut owner, status) = login(&new).await;
+    assert_eq!(status, S::OK);
+
+    // Photos of each in the other's box, then one of them leaves.
+    let theirs = friend.create_box("Fred's").await;
+    friend
+        .put(
+            &format!("/api/boxes/{}/shares/{}", theirs.id, owner_me.id),
+            &json!({"role": "contributor"}),
+        )
+        .await
+        .expect(S::NO_CONTENT);
+    let mut photos = Vec::new();
+    for (owners, id) in [(true, theirs.id), (false, b.id), (false, theirs.id)] {
+        let c = if owners { &mut owner } else { &mut friend };
+        let img: ImageInfo = c.upload("a.png", TINY_PNG).await.expect(S::CREATED).json();
+        c.post(
+            &format!("/api/boxes/{id}/items"),
+            &json!({"kind": "image", "image_id": img.id}),
+        )
+        .await
+        .expect(S::CREATED);
+        photos.push(img);
+    }
+    assert_eq!(
+        &friend.get(&photos[2].url).await.expect(S::OK).body[..],
+        TINY_PNG
+    );
+    let del = |password: &str| json!({ "password": password });
+    let r = owner.req("DELETE", "/api/me").json(&del("wrong"));
+    owner.send(r).await.expect(S::FORBIDDEN);
+    let r = owner.req("DELETE", "/api/me").json(&del(&new));
+    owner.send(r).await.expect(S::NO_CONTENT);
+    assert_eq!(login(&new).await.1, S::UNAUTHORIZED);
+    let left: Vec<MemoryBox> = friend.get("/api/boxes").await.expect(S::OK).json();
+    assert_eq!(left.iter().map(|b| b.id).collect::<Vec<_>>(), [theirs.id]);
+    assert_eq!(left[0].item_count, 1);
+    friend.get(&photos[0].url).await.expect(S::NOT_FOUND);
+    friend.get(&photos[2].url).await.expect(S::OK);
+    let conns: Vec<Connection> = friend.get("/api/connections").await.expect(S::OK).json();
+    assert!(conns.is_empty());
+    assert!(
+        state
+            .storage
+            .get(&format!("images/{}", photos[0].id))
+            .await
+            .is_err()
+    );
+    assert_ne!(friend_me.id, owner_me.id);
+}

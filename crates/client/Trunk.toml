@@ -16,3 +16,9 @@ backend = "http://127.0.0.1:3030/api/"
 [[proxy]]
 backend = "ws://127.0.0.1:3030/api/events/socket"
 ws = true
+
+# The program is over 25 MB; the server sends it compressed (`routes/static_files.rs`).
+[[hooks]]
+stage = "post_build"
+command = "sh"
+command_arguments = ["-c", "[ \"$TRUNK_PROFILE\" != release ] || gzip -9 -k -f \"$TRUNK_STAGING_DIR\"/*.js \"$TRUNK_STAGING_DIR\"/*.wasm"]

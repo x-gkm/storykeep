@@ -10,7 +10,7 @@ use storykeep_shared::{
 };
 use uuid::Uuid;
 use warp::{
-    Filter,
+    Filter, Reply,
     filters::{BoxedFilter, multipart::FormData},
     http::{HeaderValue, StatusCode, header},
     reply::Response,
@@ -181,16 +181,18 @@ async fn get(state: AppState, sess: Session, id: Uuid) -> AppResult<Response> {
     .await?
     .ok_or(AppError::NotFound)?;
 
-    let data = state.storage.get(&row.s3_key).await?;
-    let len = data.len();
-    let mut resp = Response::new(data.into());
+    let (len, mut pieces) = state.storage.get(&row.s3_key).await?;
+    let pieces = futures_util::stream::poll_fn(move |cx| pieces.poll_recv(cx));
+    let mut resp = warp::reply::stream(pieces).into_response();
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&row.content_type)
             .unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    if let Some(len) = len {
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    }
     h.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=31536000, immutable"),
