@@ -41,8 +41,6 @@ pub const LOGIN_VIEW: FocusCamera = FocusCamera {
     target: Vec3::new(0.0, 0.36, 0.22),
     distance: 3.0,
 };
-/// Where the login card hangs (its top edge): over the open tin, like the art.
-pub const LOGIN_CARD: Vec3 = Vec3::new(0.0, 1.12, -0.3);
 
 pub struct ScenePlugin;
 

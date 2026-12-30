@@ -1,5 +1,5 @@
 //! Surface textures, generated at startup (no files to download): wood and metal for the
-//! boxes, quilted velvet for their insides, woven cloth for the table. Each is a seamless tile
+//! boxes, velvet for their insides, woven cloth for the table. Each is a seamless tile
 //! with a colour that multiplies the material's own, a normal map worked out from a
 //! height, and a roughness.
 
@@ -59,7 +59,7 @@ impl FromWorld for Surfaces {
     fn from_world(world: &mut World) -> Self {
         let mut images = world.resource_mut::<Assets<Image>>();
         Self {
-            wood: surface(&mut images, SIZE, 1.6, wood),
+            wood: surface(&mut images, SIZE * 2, 1.5, wood),
             metal: surface(&mut images, SIZE, 0.5, metal),
             felt: surface(&mut images, SIZE, 1.0, felt),
         }
@@ -115,75 +115,98 @@ struct Texel {
     roughness: f32,
 }
 
-/// Boards with the grain running along U.
+/// Oiled boards with the grain running along U.
 fn wood(u: f32, v: f32) -> Texel {
     let row = v.rem_euclid(1.0) * BOARDS as f32;
     let board = row as u32;
     let across = row.fract();
     let seed = 100 + board * 17;
+    // A board and a half in three has a knot, which the grain flows around.
+    let has_knot = hash(board, 5, 7) < 0.55;
+    let (ku, kv) = (hash(board, 3, 7), 0.3 + 0.4 * hash(board, 4, 7));
+    let along = (u - ku + 0.5).rem_euclid(1.0) - 0.5;
+    let away = Vec2::new(along * BOARDS as f32 * 0.55, across - kv).length();
+    let knot = if has_knot { (-away * away * 42.0).exp() } else { 0.0 };
     // Growth rings cut lengthwise: stripes that wander, wide here and narrow there.
-    let wander = fbm(u, v, 2, BOARDS, 3, seed);
-    let rings = across * 5.0 + wander * 7.0 + hash(board, 1, 7) * 5.0;
-    let ring = (rings.fract() - 0.15).abs().min(1.0);
-    let ring = 1.0 - (1.0 - ring).powi(5);
-    // Fibres and pores: long thin streaks.
-    let fibre = fbm(u, v, 6, 190, 2, seed + 5);
-    let pore = (noise(u, v, 22, 256, seed + 9) - 0.74).max(0.0) * 3.2;
-    // A dark, rounded gap between boards.
+    let wander = fbm(u, v, 2, BOARDS, 4, seed);
+    let rings = across * 3.2 + wander * 5.5 + knot * 2.6 + hash(board, 1, 7) * 5.0;
+    let phase = rings.fract();
+    // Pale early wood darkening slowly, then a sharp edge back.
+    let late = phase.powi(3) * (1.0 - ((phase - 0.93) / 0.07).clamp(0.0, 1.0));
+    // Fibres, and pores: short thin dashes.
+    let fibre = fbm(u, v, 9, 256, 2, seed + 5);
+    let pore = (noise(u, v, 48, 400, seed + 9) - 0.78).max(0.0) * 4.0;
+    // Blotches where the wood took more oil, and hands darkened it.
+    let blotch = fbm(u, v, 3, 5, 3, 140);
     let edge = across.min(1.0 - across) * TILE / BOARDS as f32;
-    let gap = (1.0 - edge / 0.0032).clamp(0.0, 1.0);
+    let gap = (1.0 - edge / 0.0022).clamp(0.0, 1.0);
 
-    let shade = (0.8 + 0.2 * hash(board, 2, 7))
-        * (0.72 + 0.28 * ring)
-        * (0.8 + 0.3 * fibre)
-        * (1.0 - 0.45 * pore)
-        * (1.0 - 0.8 * gap);
+    let shade = (0.84 + 0.16 * hash(board, 2, 7))
+        * (1.0 - 0.34 * late)
+        * (0.86 + 0.2 * fibre)
+        * (0.82 + 0.3 * blotch)
+        * (1.0 - 0.35 * pore)
+        * (1.0 - 0.55 * knot * knot)
+        * (1.0 - 0.75 * gap);
     // Darker grain is also redder.
     let c = shade.clamp(0.0, 1.0);
     Texel {
-        color: Vec3::new(c.powf(0.8), c, c.powf(1.2)),
-        height: 0.5 * fibre + 0.25 * ring - 0.9 * pore - 4.0 * gap * gap,
-        roughness: (0.78 + 0.2 * fibre + 0.2 * pore + 0.2 * gap).min(1.0),
+        // (Less yellow than the boards are pale: oil and years.)
+        color: Vec3::new(0.84 * c.powf(0.8), 0.86 * c, 0.92 * c.powf(1.2)),
+        height: 0.5 * fibre - 0.35 * late - 0.8 * pore - 5.0 * gap * gap,
+        roughness: (0.66 + 0.22 * fibre + 0.25 * pore + 0.14 * (1.0 - blotch) + 0.2 * gap).min(1.0),
     }
 }
 
-/// Tin: brushed along U, worn, with a few scratches.
+/// How strongly a point is scratched: a few dozen short straight strokes, each fading out
+/// towards its ends.
+fn scratches(u: f32, v: f32) -> f32 {
+    let mut most: f32 = 0.0;
+    for i in 0..46 {
+        let h = |k: u32| hash(i, k, 61);
+        let near = |d: f32| (d + 0.5).rem_euclid(1.0) - 0.5;
+        let p = Vec2::new(near(u - h(0)), near(v - h(1)));
+        // Mostly along the brushing.
+        let dir = Vec2::from_angle((h(2) - 0.5) * if h(5) < 0.7 { 0.7 } else { 3.0 });
+        let long = 0.02 + 0.09 * h(3) * h(3);
+        let t = p.dot(dir) / long;
+        if t.abs() < 1.0 {
+            let off = p.perp_dot(dir).abs() * SIZE as f32;
+            most = most.max((1.0 - off * 0.9).max(0.0) * (1.0 - t * t) * (0.4 + 0.6 * h(4)));
+        }
+    }
+    most
+}
+
+/// Old tin: finely brushed along U, dulled by hands, with scratches and small dents.
 fn metal(u: f32, v: f32) -> Texel {
-    let brush = 0.6 * noise(u, v, 5, 256, 40) + 0.4 * noise(u, v, 11, 170, 41);
-    let wear = fbm(u, v, 4, 4, 4, 50);
-    // Scratches: thin level lines of a slow noise, only in worn places.
-    let line = |seed: u32| {
-        let n = noise(u, v, 3, 5, seed) * 9.0;
-        (1.0 - (n.fract() - 0.5).abs() * 60.0).max(0.0) * (wear - 0.5).max(0.0) * 4.0
-    };
-    let scratch = line(60).max(line(61)).min(1.0);
-    let dents = fbm(u, v, 5, 5, 2, 70);
-    let c = (0.86 + 0.08 * brush + 0.1 * (wear - 0.5) + 0.12 * scratch).min(1.0);
+    let brush = 0.5 * noise(u, v, 4, 256, 40) + 0.3 * noise(u, v, 9, 210, 41)
+        + 0.2 * noise(u, v, 24, 256, 42);
+    // Clouds of tarnish, sharper where they end.
+    let cloud = fbm(u, v, 3, 3, 5, 50);
+    let tarnish = ((cloud - 0.45) * 3.0).clamp(0.0, 1.0);
+    let speck = (noise(u, v, 90, 90, 55) - 0.86).max(0.0) * 5.0 * tarnish;
+    let scratch = scratches(u, v);
+    let dents = fbm(u, v, 4, 4, 2, 70);
+    let c = (0.9 + 0.07 * brush - 0.17 * tarnish - 0.25 * speck + 0.12 * scratch).clamp(0.0, 1.0);
     Texel {
-        color: Vec3::splat(c),
-        height: 0.5 * brush + 5.0 * dents - 0.8 * scratch,
-        roughness: (0.62 + 0.2 * brush + 0.45 * (wear - 0.3) - 0.15 * scratch).clamp(0.3, 1.0),
+        // Tarnish is a little brown.
+        color: Vec3::new(c, c * (1.0 - 0.03 * tarnish), c * (1.0 - 0.09 * tarnish)),
+        height: 0.4 * brush + 7.0 * dents - 0.9 * scratch - 0.5 * speck,
+        roughness: (0.55 + 0.16 * brush + 0.32 * tarnish - 0.12 * scratch).clamp(0.3, 1.0),
     }
 }
 
-/// Velvet quilted in diamonds, with a button where the seams cross.
+/// Plain velvet: a fine nap, brushed this way and that so that it catches the light in soft
+/// patches.
 fn felt(u: f32, v: f32) -> Texel {
-    /// Diamonds across a tile.
-    const N: f32 = 6.0;
-    let nap = 0.6 * noise(u, v, 160, 160, 80) + 0.4 * noise(u, v, 120, 60, 81);
-    let brushed = fbm(u, v, 4, 4, 3, 82);
-    // Distance to the two sets of slanting seams, 0 on one ..= 1 in the middle.
-    let seam = |t: f32| 1.0 - ((t.rem_euclid(1.0) - 0.5).abs() * 2.0);
-    let (a, b) = (seam((u + v) * N), seam((u - v) * N));
-    let puff = (a * std::f32::consts::FRAC_PI_2).sin() * (b * std::f32::consts::FRAC_PI_2).sin();
-    let crease = (1.0 - a.min(b) * 9.0).max(0.0);
-    let button = (1.0 - a.hypot(b) / 0.17).max(0.0).min(0.4) / 0.4;
-    let shade = (0.6 + 0.16 * nap + 0.2 * brushed) * (0.72 + 0.34 * puff) * (1.0 - 0.5 * crease)
-        + 0.3 * button;
+    let nap = 0.6 * noise(u, v, 200, 200, 80) + 0.4 * noise(u, v, 140, 70, 81);
+    let brushed = fbm(u, v, 3, 3, 4, 82);
+    let sheen = ((brushed - 0.35) * 2.2).clamp(0.0, 1.0);
     Texel {
-        color: Vec3::splat(shade.min(1.0)),
-        height: 0.8 * nap + 11.0 * puff + 4.0 * button,
-        roughness: 1.0 - 0.4 * button,
+        color: Vec3::splat(0.56 + 0.14 * nap + 0.26 * sheen),
+        height: 0.9 * nap + 5.0 * brushed,
+        roughness: 1.0,
     }
 }
 

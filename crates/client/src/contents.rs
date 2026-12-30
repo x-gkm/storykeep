@@ -22,7 +22,7 @@ use crate::map;
 use crate::api::Api;
 use crate::boxes::{BoxBody, BoxEntities, BoxRoot, approach};
 use crate::camera::{CameraControl, CameraInput, OrbitCamera};
-use crate::images::ImageCache;
+use crate::images::{ImageCache, Source};
 use crate::model::interior;
 use crate::state::{AppState, OpenBox, Room, Selection, Toasts};
 use crate::surfaces::Face;
@@ -298,7 +298,6 @@ fn sync_cards(
     selection: Res<Selection>,
     room: Res<Room>,
     mut images: ResMut<ImageCache>,
-    api: Res<Api>,
     mut cards: ResMut<Cards>,
     mut notes: ResMut<NoteTextures>,
     mut image_assets: ResMut<Assets<Image>>,
@@ -376,7 +375,10 @@ fn sync_cards(
             let (face, key) = match &item.content {
                 ItemContent::Place { lat, lon, .. } => {
                     let id = map::place_key(*lat, *lon);
-                    ImageCache::load_with(&mut images, id, || api.load_map(id, *lat, *lon));
+                    ImageCache::load_from(&mut images, id, || Source::Map {
+                        lat: *lat,
+                        lon: *lon,
+                    });
                     let ready = images.ready(id);
                     let texture = ready.map(|r| r.bevy.clone());
                     let key = hash_of((id, texture.is_some(), area.x.to_bits()));
@@ -402,7 +404,7 @@ fn sync_cards(
                     (Look::Note { texture }, key)
                 }
                 ItemContent::Image { image, .. } => {
-                    ImageCache::load(&mut images, image, &api);
+                    ImageCache::load(&mut images, image);
                     let ready = images.ready(image.id);
                     let texture = ready.map(|r| r.bevy.clone());
                     let aspect = ready.map_or(1.0, |r| r.size[0] as f32 / r.size[1].max(1) as f32);
@@ -1129,7 +1131,13 @@ fn grab_selected(
     // The pointer in the card's own (unrotated, unscaled) frame.
     let local = rotate(hit - center, -t.rotation) / t.scale;
     let corner = card.size * 0.5;
-    let near_knob = (local - corner).length() * t.scale < 0.06;
+    // Fingers are wider than a mouse pointer.
+    let reach = if touches.iter().next().is_some() {
+        0.12
+    } else {
+        0.06
+    };
+    let near_knob = (local - corner).length() * t.scale < reach;
     let on_card = local.x.abs() <= corner.x && local.y.abs() <= corner.y;
     if near_knob || on_card {
         start_grab(
@@ -1253,7 +1261,7 @@ fn drag_held(
 }
 
 /// Ends a grab: saves where the item ended up.
-fn finish_grab(grab: &mut Grab, open: &OpenBox, control: &mut CameraControl, api: &Api) {
+fn finish_grab(grab: &mut Grab, open: &mut OpenBox, control: &mut CameraControl, api: &Api) {
     control.grabbed = false;
     let Some(g) = grab.active.take() else {
         return;
@@ -1266,6 +1274,7 @@ fn finish_grab(grab: &mut Grab, open: &OpenBox, control: &mut CameraControl, api
         .and_then(|d| d.items.iter().find(|i| i.id == g.item_id))
         .and_then(|i| i.transform)
     {
+        *open.moving.entry(g.item_id).or_default() += 1;
         api.place_item(g.box_id, g.item_id, &t);
     }
 }
@@ -1275,13 +1284,13 @@ fn release_grab(
     buttons: Res<ButtonInput<MouseButton>>,
     touches: Res<bevy::input::touch::Touches>,
     mut grab: ResMut<Grab>,
-    open: Res<OpenBox>,
+    mut open: ResMut<OpenBox>,
     mut control: ResMut<CameraControl>,
     api: Res<Api>,
 ) {
     let held = buttons.pressed(MouseButton::Left) || touches.iter().next().is_some();
     if grab.active.is_some() && (!held || pinching(&touches)) {
-        finish_grab(&mut grab, &open, &mut control, &api);
+        finish_grab(&mut grab, &mut open, &mut control, &api);
     }
 }
 
@@ -1289,6 +1298,7 @@ fn release_grab(
 fn place_items(mut requests: MessageReader<PlaceItem>, mut open: ResMut<OpenBox>, api: Res<Api>) {
     for r in requests.read() {
         set_local_transform(&mut open, r.box_id, r.item_id, r.transform);
+        *open.moving.entry(r.item_id).or_default() += 1;
         api.place_item(r.box_id, r.item_id, &r.transform);
     }
 }

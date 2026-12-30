@@ -2,6 +2,8 @@
 //! straightening the item picked up inside the box (the items themselves are 3D cards,
 //! see `contents.rs`).
 
+use std::collections::{HashMap, HashSet};
+
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy_egui::{EguiContext, EguiTextureHandle, EguiUserTextures, egui};
@@ -23,10 +25,11 @@ use crate::camera::apply_camera;
 use crate::editor::CardsBeside;
 use crate::images::ImageCache;
 use crate::capsule::{self, When};
+use crate::drafts::{self, Drafts, EditedItem};
 use crate::lang::{t, tf};
 use crate::map::{self, Picker};
 use crate::panels::{PanelContext, PanelKind, PanelPass, Panels, card, panel_ctx, scroll_area};
-use crate::state::{AppState, OpenBox, Room, Selection, Session, Toasts, Undo};
+use crate::state::{AppState, arrived, OpenBox, Room, Selection, Session, Toasts, Undo};
 use crate::ui::{field_label, kept_for, muted, purge_button, palette, primary_button, short_date, title};
 
 /// Most room a note's text takes on the item card (points): the card doesn't scroll,
@@ -68,13 +71,19 @@ pub struct ItemsState {
     new_body: String,
     image_caption: String,
     /// Box an image is currently being uploaded into.
-    uploading: Option<Uuid>,
+    uploading: HashMap<Uuid, u32>,
+    /// Photos put into boxes so far: each lands a little further round.
+    dropped: usize,
     adding_note: bool,
     editing: Option<EditDraft>,
     confirm_delete: Option<Uuid>,
     /// The comment being written, and the item it is for.
     comment: (Option<Uuid>, String),
     commenting: bool,
+    /// An edit is on its way.
+    saving: bool,
+    /// Items the server was asked to delete.
+    deleting: HashSet<Uuid>,
     /// How much my photos take up.
     usage: Option<ImageUsage>,
     /// Asked whether to delete this for good.
@@ -108,6 +117,8 @@ impl Plugin for ItemsPlugin {
     fn build(&self, app: &mut App) {
         web::listen_for_dropped_files();
         app.init_resource::<ItemsState>()
+            .add_systems(OnEnter(AppState::Room), take_up_draft)
+            .add_systems(Update, note_draft.run_if(in_state(AppState::Room)))
             .add_systems(OnEnter(AppState::Login), |mut s: ResMut<ItemsState>| {
                 *s = ItemsState::default();
             })
@@ -126,6 +137,37 @@ impl Plugin for ItemsPlugin {
             .add_systems(Update, drop_photos.before(handle_item_replies))
             .add_systems(PanelPass(PanelKind::Item), item_card);
     }
+}
+
+/// Goes on with what this user was writing when the page was closed or the session ended.
+fn take_up_draft(session: Res<Session>, mut state: ResMut<ItemsState>) {
+    let Some(draft) = drafts::recall(&session) else {
+        return;
+    };
+    state.new_title = draft.title;
+    state.new_body = draft.body;
+    state.editing = draft.edit.map(|e| EditDraft {
+        item_id: e.item_id,
+        title: e.title,
+        body: e.body,
+        caption: e.caption,
+        base: e.base,
+    });
+}
+
+fn note_draft(state: Res<ItemsState>, mut drafts: ResMut<Drafts>) {
+    if !state.is_changed() {
+        return;
+    }
+    drafts.now.title.clone_from(&state.new_title);
+    drafts.now.body.clone_from(&state.new_body);
+    drafts.now.edit = state.editing.as_ref().map(|e| EditedItem {
+        item_id: e.item_id,
+        title: e.title.clone(),
+        body: e.body.clone(),
+        caption: e.caption.clone(),
+        base: e.base,
+    });
 }
 
 /// Items added, changed, moved or taken out by somebody else (see `live`): into the
@@ -271,13 +313,18 @@ fn top_layer(open: &OpenBox, box_id: Uuid) -> u32 {
 
 /// Where a new item lands: near the middle, a little scattered, on top of the rest; on
 /// the lid while it is shut (see [`ShutLid`]), else inside.
-fn new_item_transform(open: &OpenBox, shut: &ShutLid, box_id: Uuid) -> ItemTransform {
+fn new_item_transform(
+    open: &OpenBox,
+    shut: &ShutLid,
+    box_id: Uuid,
+    more: usize,
+) -> ItemTransform {
     let items = open
         .detail_for(box_id)
         .map(|d| d.items.as_slice())
         .unwrap_or_default();
     let top = top_layer(open, box_id);
-    let n = items.len() as f32;
+    let n = (items.len() + more) as f32;
     // Golden-angle scatter so consecutive items don't land on top of each other.
     let a = n * 2.399_963;
     let r = 0.12 + 0.03 * (n % 5.0);
@@ -309,12 +356,17 @@ fn handle_item_replies(
         match reply {
             ApiReply::ItemCreated { box_id, result } => match result {
                 Ok(item) => {
+                    // The live event may have brought it already.
+                    let mut known = false;
                     if let Some(detail) =
                         open.detail.as_mut().filter(|d| d.memory_box.id == *box_id)
                     {
-                        detail.items.push(item.clone());
+                        known = detail.items.iter().any(|i| i.id == item.id);
+                        if !known {
+                            detail.items.push(item.clone());
+                        }
                     }
-                    if let Some(b) = room.get_mut(*box_id) {
+                    if !known && let Some(b) = room.get_mut(*box_id) {
                         b.item_count += 1;
                     }
                     focus.selected = Some(item.id);
@@ -348,12 +400,29 @@ fn handle_item_replies(
                     toasts.error(tf("Could not add it: {}", &[e]));
                 }
             },
+            ApiReply::ItemMoved {
+                box_id,
+                item_id,
+                result,
+            } => {
+                arrived(&mut open.moving, *item_id);
+                if let Err(e) = result {
+                    toasts.error(tf("Could not save the change: {}", &[e]));
+                    // Back to where it really is, unless it is being moved again.
+                    if open.id == Some(*box_id) && !open.moving.contains_key(item_id) {
+                        api.load_box(*box_id);
+                    }
+                }
+            }
             ApiReply::ItemUpdated { box_id, result }
             | ApiReply::ItemPlaced { box_id, result }
             | ApiReply::ItemCommented { box_id, result } => {
                 let commented = matches!(reply, ApiReply::ItemCommented { .. });
                 if commented {
                     state.commenting = false;
+                }
+                if matches!(reply, ApiReply::ItemUpdated { .. }) {
+                    state.saving = false;
                 }
                 match result {
                     Ok(item) => {
@@ -391,7 +460,7 @@ fn handle_item_replies(
                 box_id,
                 item_id,
                 result,
-            } => match result {
+            } => { state.deleting.remove(item_id); match result {
                 Ok(()) => {
                     if let Some(detail) =
                         open.detail.as_mut().filter(|d| d.memory_box.id == *box_id)
@@ -416,7 +485,7 @@ fn handle_item_replies(
                     }
                 }
                 Err(e) => toasts.error(tf("Could not delete it: {}", &[e])),
-            },
+            } },
             ApiReply::ItemRestored { box_id, result } => match result {
                 Ok(item) => {
                     let mut known = false;
@@ -475,13 +544,14 @@ fn handle_item_replies(
                     map.located(result);
                 }
             }
-            ApiReply::UploadStarted { box_id } => state.uploading = Some(*box_id),
+            ApiReply::UploadStarted { box_id } => *state.uploading.entry(*box_id).or_default() += 1,
             ApiReply::ImageUploaded {
                 box_id,
                 caption,
                 result,
             } => {
-                state.uploading = None;
+                arrived(&mut state.uploading, *box_id);
+                state.dropped += 1;
                 api.load_usage();
                 match result {
                     Ok(info) => api.create_item(
@@ -489,7 +559,12 @@ fn handle_item_replies(
                         &CreateItemRequest::Image {
                             image_id: info.id,
                             caption: caption.clone(),
-                            transform: Some(new_item_transform(&open, &shut, *box_id)),
+                            transform: Some(new_item_transform(
+                                &open,
+                                &shut,
+                                *box_id,
+                                state.dropped,
+                            )),
                         },
                     ),
                     Err(e) => toasts.error(tf("Upload failed: {}", &[e])),
@@ -733,12 +808,19 @@ pub fn selected_item_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mu
                     .clicked()
                 {
                     p.api.delete_item(b.id, item.id);
+                    p.state.deleting.insert(item.id);
                     p.state.confirm_delete = None;
                 }
                 if ui.small_button(t("No")).clicked() {
                     p.state.confirm_delete = None;
                 }
-            } else if ui.small_button(t("Delete")).clicked() {
+            } else if ui
+                .add_enabled(
+                    !p.state.deleting.contains(&item.id),
+                    egui::Button::new(t("Delete")).small(),
+                )
+                .clicked()
+            {
                 p.state.confirm_delete = Some(item.id);
             }
         });
@@ -1022,7 +1104,7 @@ fn edit_item_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsU
             t("Save")
         };
         if ui
-            .add_enabled(save.is_some(), primary_button(label))
+            .add_enabled(save.is_some() && !p.state.saving, primary_button(label))
             .clicked()
             && let Some(mut req) = save
         {
@@ -1032,6 +1114,7 @@ fn edit_item_ui(ui: &mut egui::Ui, b: &MemoryBox, item: &BoxItem, p: &mut ItemsU
             }
             req.base_updated_at = Some(base);
             p.api.update_item(b.id, item.id, &req);
+            p.state.saving = true;
         }
         let cancel = if conflict {
             t("Keep theirs")
@@ -1064,7 +1147,7 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
     if let Some(detail) = open.detail_for(b.id) {
         for item in &detail.items {
             if let ItemContent::Image { image, .. } = &item.content {
-                ImageCache::load(&mut p.cache, image, &p.api);
+                ImageCache::load(&mut p.cache, image);
             }
         }
     }
@@ -1100,7 +1183,7 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
                     name,
                     lat,
                     lon,
-                    transform: Some(new_item_transform(open, &p.shut, b.id)),
+                    transform: Some(new_item_transform(open, &p.shut, b.id, 0)),
                 },
             );
         }
@@ -1140,7 +1223,7 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
                 &CreateItemRequest::Note {
                     title: s.new_title.trim().to_owned(),
                     body: s.new_body.clone(),
-                    transform: Some(new_item_transform(open, &p.shut, b.id)),
+                    transform: Some(new_item_transform(open, &p.shut, b.id, 0)),
                     opens_at: opens_at.flatten(),
                 },
             );
@@ -1160,9 +1243,9 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
             .desired_width(f32::INFINITY),
     );
     ui.horizontal(|ui| {
-        let uploading = p.state.uploading == Some(b.id);
+        let uploading = p.state.uploading.get(&b.id).copied().unwrap_or(0);
         if ui
-            .add_enabled(!uploading, egui::Button::new(t("Upload Photo\u{2026}")))
+            .add_enabled(uploading == 0, egui::Button::new(t("Upload Photo\u{2026}")))
             .on_hover_text(t("PNG, JPEG, WebP or GIF. Large photos are made smaller."))
             .clicked()
             && let Err(e) = p
@@ -1172,9 +1255,9 @@ pub fn add_ui(ui: &mut egui::Ui, b: &MemoryBox, open: &OpenBox, p: &mut ItemsUi)
             p.toasts
                 .error(tf("Could not open the file picker: {}", &[&e]));
         }
-        if uploading {
+        if uploading > 0 {
             ui.spinner();
-            ui.label(muted(t("uploading\u{2026}")));
+            ui.label(muted(tf("uploading {}\u{2026}", &[&uploading])));
         }
         if ui.button(t("Mark a place\u{2026}")).clicked() {
             p.state.map = Some(Picker::default());

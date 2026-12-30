@@ -72,8 +72,13 @@ web-sys = { version = "0.3", features = [
     "RequestCredentials",
     "Response",
     "ImageBitmap",
-    "OffscreenCanvas",
-    "OffscreenCanvasRenderingContext2d",
+    "HtmlCanvasElement",
+    "CanvasRenderingContext2d",
+    "AbortSignal",
+    "ImageBitmapOptions",
+    "ResizeQuality",
+    "KeyboardEvent",
+    "VisibilityState",
     "TextMetrics",
     "CanvasGradient",
     "ImageData",
@@ -89,7 +94,6 @@ web-sys = { version = "0.3", features = [
     "WebSocket",
     "Navigator",
     "Storage",
-    "ImageEncodeOptions",
 ] }
 async-channel = "2"
 console_error_panic_hook = "0.1"

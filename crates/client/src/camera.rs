@@ -395,7 +395,7 @@ fn touch_input(
             pan_delta(&mut cam, d, aim.drag_speed());
         }
         [a, b, ..] => {
-            // Pinch to zoom, twist to turn, move both fingers to pan.
+            // Pinch to zoom, twist to turn; both fingers up or down tilt, sideways pan.
             let span = b.position() - a.position();
             let (dist, angle) = (span.length(), span.y.atan2(span.x));
             if let Some(kind) = control.touch_panel {
@@ -421,7 +421,12 @@ fn touch_input(
             }
             control.pinch = Some((dist, angle));
             control.moved = true;
-            pan_delta(&mut cam, (a.delta() + b.delta()) * 0.5, aim.drag_speed());
+            let both = (a.delta() + b.delta()) * 0.5;
+            // (Only if they go the same way: a pinch upright isn't a tilt.)
+            if a.delta().y * b.delta().y > 0.0 {
+                turn_delta(&mut cam, Vec2::new(0.0, both.y));
+            }
+            pan_delta(&mut cam, Vec2::new(both.x, 0.0), aim.drag_speed());
         }
         [] => {}
     }

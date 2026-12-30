@@ -28,6 +28,12 @@ fn start_drawing(mut camera: Single<&mut Camera, With<OrbitCamera>>, mut frames:
         if *frames > WAIT {
             camera.is_active = true;
         }
+    } else if *frames < WAIT + 4 {
+        // The first of these compiles the shaders; only then is there something to see.
+        *frames += 1;
+        if *frames == WAIT + 4 {
+            crate::web::started();
+        }
     }
 }
 
@@ -42,8 +48,8 @@ struct Pace {
     step: u32,
 }
 
-/// Slower than this on average (40 fps) isn't smooth.
-const SLOW: f32 = 1.0 / 40.0;
+/// Slower than this on average (48 fps) isn't smooth.
+const SLOW: f32 = 1.0 / 48.0;
 const STRETCH: f32 = 1.5;
 
 /// While it is slow, gives up smooth edges first, then the lamp's shadow (the soft patch

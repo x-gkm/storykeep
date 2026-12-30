@@ -85,3 +85,22 @@ git pull && docker compose up -d --build
 
 `docker compose up -d db`, then
 `psql postgresql://storykeep:<password>@127.0.0.1:5432/storykeep`.
+
+## Somebody forgot their password
+
+There is no e-mail to send a link to. Whoever runs the server gives them a new password, which
+they change under Menu → My account:
+
+    docker compose exec app storykeep-server reset-password THEIR_USERNAME
+
+With Render (whose free plan has no shell) run it on your own machine against the hosted database:
+
+    docker run --rm -e DATABASE_URL='THE_SUPABASE_ADDRESS' storykeep storykeep-server reset-password THEIR_USERNAME
+
+Make sure it is really them who is asking.
+
+## One server only
+
+Live updates, who is in a box and the rate limits are kept in the server's memory. With two
+servers people would miss each other's changes: run one. (To grow beyond that, send the events
+through Postgres `LISTEN` / `NOTIFY`.)

@@ -15,7 +15,7 @@ use storykeep_shared::{
 use uuid::Uuid;
 
 use crate::api::{Api, ApiReply};
-use crate::boxes::{BoxEntities, BoxLayout, approach, box_view, dims_of};
+use crate::boxes::{BoxEntities, BoxLayout, Renaming, approach, box_view, dims_of};
 use crate::capsule::{self, CapsuleTab};
 use crate::camera::{OrbitCamera, apply_camera};
 use crate::items::{self, ItemsUi};
@@ -25,7 +25,7 @@ use crate::panels::{
 };
 use crate::people::{self, SharingUi};
 use crate::state::{AppState, OpenBox, Room, Selection, Session, Toasts};
-use crate::ui::{muted, palette, primary_button, small_caps, title};
+use crate::ui::{muted, palette, primary_button, rename_title, small_caps, title};
 
 /// Wait this long after the last edit before sending a `PATCH`.
 const SAVE_DEBOUNCE_SECS: f64 = 0.6;
@@ -38,6 +38,8 @@ pub struct PendingSaves {
     /// What I changed and the server hasn't confirmed: only that is sent, so somebody
     /// else editing the same box keeps their changes.
     changed: HashMap<Uuid, Changed>,
+    /// Boxes that could not be saved so far, and how long to wait before the next try.
+    failed: HashMap<Uuid, f64>,
     seq: u64,
     latest_sent: HashMap<Uuid, u64>,
 }
@@ -51,12 +53,17 @@ struct Changed {
 }
 
 impl PendingSaves {
-    fn mark(&mut self, old: &MemoryBox, new: &MemoryBox, now: f64) {
+    pub fn mark(&mut self, old: &MemoryBox, new: &MemoryBox, now: f64) {
         self.dirty.insert(new.id, now);
         let c = self.changed.entry(new.id).or_default();
         c.name |= old.name != new.name;
         c.style |= old.style != new.style;
         c.appearance |= old.appearance != new.appearance;
+    }
+
+    /// The last try to save it failed; there will be another.
+    fn is_failing(&self, id: Uuid) -> bool {
+        self.failed.contains_key(&id)
     }
 
     pub fn is_saving(&self, id: Uuid) -> bool {
@@ -77,6 +84,8 @@ enum Tab {
 struct EditorUi {
     tab: Tab,
     confirm_delete: Option<Uuid>,
+    /// Asked the server to delete (or take off my table) this box.
+    deleting: Option<Uuid>,
 }
 
 impl Default for EditorUi {
@@ -84,6 +93,7 @@ impl Default for EditorUi {
         Self {
             tab: Tab::Add,
             confirm_delete: None,
+            deleting: None,
         }
     }
 }
@@ -174,9 +184,14 @@ fn handle_save_replies(
     mut pending: ResMut<PendingSaves>,
     mut room: ResMut<Room>,
     mut toasts: ResMut<Toasts>,
+    mut editor: ResMut<EditorUi>,
+    time: Res<Time>,
     api: Res<Api>,
 ) {
     for reply in replies.read() {
+        if matches!(reply, ApiReply::BoxDeleted { .. } | ApiReply::BoxLeft { .. }) {
+            editor.deleting = None;
+        }
         let ApiReply::BoxSaved { id, seq, result } = reply else {
             continue;
         };
@@ -186,6 +201,7 @@ fn handle_save_replies(
         }
         match result {
             Ok(saved) => {
+                pending.failed.remove(id);
                 // Only adopt the server copy if nothing was edited since.
                 if is_latest && !pending.dirty.contains_key(id) {
                     pending.changed.remove(id);
@@ -202,6 +218,17 @@ fn handle_save_replies(
                 }
             }
             Err(e) => {
+                // The network or the server for a moment: try again, the card says so.
+                if e.status == 0 || e.status >= 500 {
+                    let wait = pending.failed.get(id).map_or(2.0, |w| (w * 2.0).min(30.0));
+                    pending.failed.insert(*id, wait);
+                    pending
+                        .dirty
+                        .entry(*id)
+                        .or_insert(time.elapsed_secs_f64() + wait - SAVE_DEBOUNCE_SECS);
+                    continue;
+                }
+                pending.failed.remove(id);
                 toasts.error(tf("Could not save the box: {}", &[e]));
                 // Not allowed any more, or gone: show what is really there.
                 if matches!(e.status, 403 | 404) {
@@ -279,11 +306,14 @@ fn place_box_card(
     room: Res<Room>,
     layout: Res<BoxLayout>,
     beside: CardsBeside,
+    focus: Res<crate::contents::ItemFocus>,
     mut slide: Local<f32>,
     mut panels: ResMut<Panels>,
 ) {
     let placed = selection
         .selected
+        // On a phone there is room for one card: that of the item in hand comes first.
+        .filter(|_| focus.selected.is_none() || !panels::is_narrow(beside.camera.0))
         .and_then(|id| Some((room.get(id)?, layout.position(id)?)));
     match placed {
         Some((b, at)) => {
@@ -481,6 +511,7 @@ fn box_card(
     session: Res<Session>,
     presence: Res<crate::presence::Presence>,
     mut capsule_tab: ResMut<CapsuleTab>,
+    mut renaming: ResMut<Renaming>,
     time: Res<Time>,
 ) {
     if !panels.is_shown(PanelKind::Box) {
@@ -510,7 +541,17 @@ fn box_card(
 
     card(&ctx, &mut panels, PanelKind::Box, |ui| {
         ui.horizontal(|ui| {
-            title(ui, &original.name);
+            if renaming.is(id) {
+                if let Some(name) = renaming.field(ui, 24.0) {
+                    draft.name = name;
+                }
+            } else if original.role.can_edit() {
+                if rename_title(ui, &original.name, 27.0, palette::INK, 300.0) {
+                    renaming.start(id, &original.name);
+                }
+            } else {
+                title(ui, &original.name);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if ui
                     .add(egui::Button::new("\u{00d7}").frame(false))
@@ -531,7 +572,13 @@ fn box_card(
         };
         ui.horizontal(|ui| {
             small_caps(ui, &subtitle);
-            if pending.is_saving(id) {
+            if pending.is_failing(id) {
+                ui.label(
+                    egui::RichText::new(t("not saved yet, trying again\u{2026}"))
+                        .small()
+                        .color(palette::ERROR),
+                );
+            } else if pending.is_saving(id) {
                 ui.label(muted(t("saving\u{2026}")).small());
             }
         });
@@ -604,6 +651,7 @@ fn box_card(
         && let Some(b) = room.get_mut(id)
     {
         b.placement = placement;
+        *room.placing.entry(id).or_default() += 1;
         api.place_box(id, placement.as_ref());
     }
     if close {
@@ -742,6 +790,7 @@ fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api
         ui.horizontal(|ui| {
             if ui.add(primary_button(t("Delete"))).clicked() {
                 api.delete_box(id);
+                editor.deleting = Some(id);
                 editor.confirm_delete = None;
             }
             if ui.button(t("Keep it")).clicked() {
@@ -749,7 +798,12 @@ fn customize_ui(ui: &mut egui::Ui, b: &mut MemoryBox, editor: &mut EditorUi, api
             }
         });
     } else if ui
-        .button(egui::RichText::new(t("Delete this box\u{2026}")).color(palette::ERROR))
+        .add_enabled(
+            editor.deleting != Some(id),
+            egui::Button::new(
+                egui::RichText::new(t("Delete this box\u{2026}")).color(palette::ERROR),
+            ),
+        )
         .clicked()
     {
         editor.confirm_delete = Some(id);
@@ -767,6 +821,7 @@ fn leave_ui(ui: &mut egui::Ui, b: &MemoryBox, me: Uuid, editor: &mut EditorUi, a
         ui.horizontal(|ui| {
             if ui.add(primary_button(t("Remove"))).clicked() {
                 api.leave_box(id, me);
+                editor.deleting = Some(id);
                 editor.confirm_delete = None;
             }
             if ui.button(t("Keep it")).clicked() {
@@ -787,7 +842,7 @@ fn leave_ui(ui: &mut egui::Ui, b: &MemoryBox, me: Uuid, editor: &mut EditorUi, a
 
 /// With no boxes yet, a card on the empty table invites you to start one.
 fn place_welcome_card(room: Res<Room>, mut panels: ResMut<Panels>) {
-    if room.boxes.is_empty() && !room.loading {
+    if room.boxes.is_empty() && (!room.loading || room.failed.is_some()) {
         panels.show(
             PanelKind::Welcome,
             PanelPlacement {
@@ -803,10 +858,14 @@ fn place_welcome_card(room: Res<Room>, mut panels: ResMut<Panels>) {
 fn welcome_card(
     mut contexts: Query<(&PanelContext, &mut EguiContext)>,
     mut panels: ResMut<Panels>,
-    room: Res<Room>,
+    mut room: ResMut<Room>,
+    mut replies: MessageReader<ApiReply>,
     api: Res<Api>,
     mut asked: Local<bool>,
 ) {
+    if replies.read().any(|r| matches!(r, ApiReply::BoxCreated(_))) {
+        *asked = false;
+    }
     if !panels.is_shown(PanelKind::Welcome) {
         *asked = false;
         return;
@@ -814,6 +873,22 @@ fn welcome_card(
     let Some(ctx) = panel_ctx(&mut contexts, PanelKind::Welcome) else {
         return;
     };
+    if let Some(why) = room.failed.as_ref().map(|f| f.why.clone()) {
+        card(&ctx, &mut panels, PanelKind::Welcome, |ui| {
+            title(ui, t("Your boxes are out of reach"));
+            ui.add_space(8.0);
+            ui.label(t(
+                "They are safe, but the server can't be reached right now. Trying again\u{2026}"
+            ));
+            ui.label(muted(&why).small());
+            ui.add_space(12.0);
+            if ui.add(primary_button(t("Try again"))).clicked() {
+                room.loading = true;
+                api.load_boxes();
+            }
+        });
+        return;
+    }
     card(&ctx, &mut panels, PanelKind::Welcome, |ui| {
         title(ui, t("An Empty Table"));
         small_caps(ui, t("Every story needs a keeper"));

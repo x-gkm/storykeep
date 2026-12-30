@@ -1,89 +1,89 @@
-# Yapılacaklar
+# Storykeep: yaptıklarımız ve yapacaklarımız
 
-`[x]` yapıldı ve denendi, `[ ]` bekliyor.
+Son güncelleme: 30 Aralık 2026. Tik (`[x]`) = yapıldı ve denendi. Boş (`[ ]`) = daha yapılmadı.
 
-## 1. Kurulum
+## Sırada (daha yapılmadı)
 
-- [x] PostgreSQL 18 indirildi ve Docker'da çalışıyor (`docker compose up -d db`, yalnızca bu bilgisayardan `127.0.0.1:5432`)
-- [ ] İsteğe bağlı: `psql` komutu için `sudo apt install postgresql-client`
+- [ ] Pull request'in (#1) Gökmen tarafından incelenmesi ve `main`'e birleştirilmesi
+- [ ] Supabase projesi: Data API kapalı, bağlantı adresi ve S3 anahtarı (adımlar `docs/deploy.md`)
+- [ ] Render'da Blueprint ile kurulum ve canlı adresin kontrolü
+- [ ] Canlı veritabanı için düzenli yedekleme
+- [ ] Gerçek telefonda deneme: akıcılık, not yazarken klavye, iki parmak hareketleri, "Bulunduğum yer"
+- [ ] iPhone / Safari'de deneme
+- [ ] İki gerçek kişiyle, iki ayrı bilgisayarda deneme
+- [ ] Proje raporunun (`Storykeep_Project_Report_Draft.docx`) yeni özelliklerle güncellenmesi
 
-## 2. Sunucu düzeltmeleri
+## 1. Kurulum ve depo
 
-- [x] Bağlantı silinince, paylaşılan kutunun karşı tarafın masasındaki eski konumu da siliniyor
-- [x] API testleri servisler kapalıyken "ok" demiyor, hata veriyor (bilerek atlamak için `SKIP_API_TESTS=1`)
-- [x] Giriş, kayıt ve kullanıcı aramaya deneme sınırı (429 + `Retry-After`)
-- [x] `COOKIE_SECURE`, sunucu dışarıya açıksa varsayılan olarak açık
-- [x] Görünen ad değişince diğer kullanıcılara canlı bildiriliyor
-- [x] Depodan silinemeyen fotoğraflar sonraki temizlikte yeniden deneniyor
-- [x] Her düzeltme için test
+- [x] PostgreSQL kuruldu (Docker ile, veriler kalıcı)
+- [x] Dosya deposu (SeaweedFS), HTTPS proxy ve uygulama tek komutla açılıyor (`docker compose up -d`)
+- [x] Yerel adres uyarısız açılıyor: http://localhost:3030
+- [x] GitHub'a SSH ile bağlanıldı, dal gönderildi, pull request açıldı (#1)
+- [x] GitHub'da otomatik testler (CI) çalışıyor
+- [x] Deneme hesapları: `esra_demo`, `gokmen_demo`
 
-## 3. Ekran ve kutu büyütme hareketleri
+## 2. Kutular
 
-- [x] Ctrl + tekerlek ve trackpad kıstırması sayfayı değil sahneyi büyütüyor
-- [x] Kutunun üstünde başlayan iki parmak hareketi kutuyu sürüklemiyor, yakınlaştırıyor
-- [x] Yakınlaştırma hızı Windows ekran ölçeğinden (%125, %150) etkilenmiyor
-- [x] Aynı miktarda ileri ve geri tekerlek aynı görünüme dönüyor
-- [x] Kutu kapalıyken imlecin olduğu yere yakınlaşıyor
-- [x] Masa sürüklenirken imlecin altında kalıyor
-- [x] Açık kutuya yakınlaşınca kutunun kartı ekrandan taşmıyor
-- [ ] Gerçek telefon/tablet ve trackpad ile elle deneme
+- [x] Masada tek kutu, diğerleri menüden veya oklarla seçiliyor, liste okla açılıp kapanıyor
+- [x] Kutunun adı, etiketine veya kalem işaretine tıklanınca yerinde değişiyor
+- [x] Yakınlaştırma, kıstırma ve kaydırma hareketleri düzeltildi
+- [x] Taşınan kutu kalkıyor, eğiliyor, ağırlığıyla masaya iniyor
+- [x] Kartlar büyütülüp küçültülebiliyor, yazıları net
+- [x] Silineni geri alma: hemen "Geri al", sonra 30 gün "Son silinenler", istenirse kalıcı silme
 
-## 3b. Ortak kullanım ve izinler
+## 3. Paylaşma ve birlikte kullanma
 
-- [x] Kutu sahibi her arkadaşına ayrı izin veriyor: **Can look** (sadece bakar), **Can add** (ekler, kendi eklediğini düzenler, taşır), **Can edit** (her şeyi düzenler, kutunun adını ve görünümünü değiştirir)
-- [x] Kutuyu silmek ve paylaşmak sadece sahibinde
-- [x] İzinler sunucuda denetleniyor, değişince arkadaşın ekranına hemen yansıyor
-- [x] Eski paylaşımlar aynı kaldı (Can add)
-- [x] İki kişi aynı notu düzenlerse yazılar birbirini silmiyor, ikinci kişi uyarılıyor
-- [x] İki kişi kutunun farklı özelliklerini değiştirirse ikisi de kalıyor
-- [x] Kutuda o an kimin olduğu görünüyor (kartta ve kutunun etiketinde)
-- [x] Not ve fotoğraflara kalp ve yorum
-- [x] Silineni geri alma: hemen "Geri al", sonra 30 gün "Son silinenler"
-- [x] Türkçe arayüz (tarayıcı Türkçeyse kendiliğinden, menüden değişir)
-- [ ] İki gerçek kişiyle elle deneme
+- [x] Üç izin: bakar, ekler, düzenler (sunucuda denetleniyor, değişince ekrana hemen yansıyor)
+- [x] Kutuda o an kimin olduğu görünüyor
+- [x] Kalp ve yorum
+- [x] İki kişi aynı notu düzenlerse yazılar birbirini silmiyor
 
-## 3d. Zaman kapsülü, mektup, yer
+## 4. İçerik
 
-- [x] Kutuyu zaman kapsülü olarak mühürleme: erken açılmıyor, açılınca tekrar mühürlenmiyor
+- [x] Zaman kapsülü: erken açılmıyor, açıldıktan sonra tekrar mühürlenmiyor
 - [x] Mühürlü mektup
-- [x] Harita kartı: arama, konumum, tıklayarak işaretleme, Yandex Haritalar'da açma
-- [x] Menüde kutu listesi okla açılıp kapanıyor
+- [x] Harita kartı: arama, haritadan seçme, Yandex Haritalar'da açma
+- [x] Fotoğraflar yüklenmeden önce küçültülüyor
+- [x] Kişi başı 100 MB fotoğraf sınırı
 
-## 3e. Yükleme sınırı
+## 5. Görüntü ve dil
 
-- [x] Kişi başı 100 MB fotoğraf sınırı, kullanılan alan kartta görünüyor
-- [x] Fotoğraflar yüklenmeden önce tarayıcıda küçültülüyor (en uzun kenar 2048 piksel)
-- [x] Son silinenler'den kalıcı silme (yer açar)
+- [x] Budaklı ahşap, eskimiş teneke, sade kadife iç, yıpranmış örtü, eski pirinç
+- [x] Aydınlatılmış masa, masaya bağlı ışık ve gölge
+- [x] Kutu adı ve "1 / 3" etiketi koyu deri ve pirinç görünümünde
+- [x] Türkçe arayüz, Türkiye saatine göre tarihler
+- [x] İlk açılıştaki uzun donma giderildi, yavaş cihazda kalite kendiliğinden düşüyor
 
-## 3c. Görüntü
+## 6. "Canlıya çıkış incelemesi" raporundaki maddeler
 
-- [x] Ahşap ve teneke dokusu, içte keçe, örtüde kumaş dokusu, kâğıtta lif
-- [x] Kutuların altında yumuşak gölge, yandan gelen lamba ışığı
-- [x] İlk açılıştaki uzun donma giderildi (bu bilgisayarda 32 saniyeden 4 saniyeye)
-- [x] Yavaş cihazda kalite kendiliğinden düşüyor
-- [x] Masada tek kutu, diğerleri menüden veya alttaki oklarla seçiliyor
-- [x] Kartlar tekerlekle, kıstırmayla veya − / + ile büyüyor, fotoğraf kartta büyük görünüyor
-- [x] Taşınan kutu kalkıyor, eğiliyor, masaya iniyor; gölgesi ve ışık masaya bağlı
-- [x] Yıpranmış örtü, eski pirinç, köşelere doğru kararan ışık
-- [x] Kapitone kadife iç, daha aydınlık masa, daha ağır kutu
-- [ ] Telefonda akıcılık denemesi
+Rapor projenin 2 Aralık'taki ilk sürümüne bakmıştı.
 
-## 4. Yayına alma (deploy)
+Kritik ve yüksek:
 
-- [x] `Dockerfile`, `compose.yaml` (HTTPS proxy + sunucu + PostgreSQL + fotoğraf deposu), `.env.example`
-- [x] Kurulum, güncelleme ve yedekleme anlatımı: `docs/deploy.md`
-- [x] Docker imajı derlendi ve tüm sistem bu bilgisayarda denendi
-- [x] Sunucu seçimi: Render (uygulama) + Supabase (veritabanı ve fotoğraflar), ikisi de ücretsiz
-- [x] Veritabanına şifreli (TLS) bağlantı desteği ve `render.yaml`
-- [ ] Supabase projesi: Data API kapalı, bağlantı adresi ve S3 anahtarı alındı (adımlar `docs/deploy.md` içinde)
-- [ ] Render'da Blueprint ile kurulum
-- [ ] Canlı adresin kontrolü
-- [ ] Düzenli yedekleme
+- [x] 1. Şifre değiştirme, diğer cihazlardan çıkış, hesap silme. Unutulan şifre: yönetici komutu (`docs/deploy.md`)
+- [x] 2. Giriş, kayıt ve arama için deneme sınırı
+- [x] 3. Yükleme sınırı; fotoğraflar belleğe alınmadan parça parça gönderiliyor
+- [x] 4. Güvenli çerez varsayılan olarak açık
+- [x] 5. Güvenlik başlıkları (CSP, HSTS, çerçeve engeli) ve sıkıştırma (26 MB yerine 9 MB iniyor)
+- [x] 6. Sunucu düzgün kapanıyor (SIGTERM)
+- [x] 7. Yavaş bağlantı belleği şişiremiyor; tek sunucu kuralı `docs/deploy.md` içinde
+- [x] 8. Hata ekranı: 3B yoksa, program inmezse veya çökerse açıklama ve "Yenile" düğmesi
+- [x] 9. İstekler zaman aşımına uğruyor, düğmeler kilitli kalmıyor
+- [x] 10. Sunucuya ulaşılamayınca boş masa yerine açıklama, kendiliğinden yeniden deneme
+- [x] 11. Giriş ve kayıt gerçek HTML formu; klavye: Enter açar, Esc kapatır, Page Up / Down kutu değiştirir, M menü
+- [ ] 11b. Kutunun içindekiler ekran okuyucuyla okunamıyor (sadece bildirimler okunuyor)
+- [x] 12. Telefonda giriş artık telefonun kendi klavyesiyle (gerçek cihazda denenmedi)
 
-## 5. Depo
+Tasarım ve orta önemdekiler:
 
-- [x] CI dosyası yazıldı (`.github/workflows/ci.yml`)
-- [x] CI GitHub'da çalıştı, testler yeşil
-- [x] Değişiklikler `fixes-zoom-deploy` dalında commit edildi
-- [x] Dalın GitHub'a gönderilmesi
-- [x] Pull request açıldı (#1)
+- [x] Dik telefon ekranında kutu üstte, kart altta
+- [x] İki parmakla eğme, parmak için daha geniş tutma alanı
+- [x] Yazı tipleri 1,5 MB yerine 0,14 MB, yüklenirken inen miktar görünüyor
+- [x] Gri yazılar daha koyu, hata bildirimleri kapatılana kadar duruyor
+- [x] Aynı öğenin iki kez görünmesi, taşınan öğenin geri zıplaması, çift tıklama
+- [x] Kaydedilemeyen değişiklik yeniden deneniyor ve kartta yazıyor
+- [x] Fotoğraf belleği sınırlı, aynı anda en çok 4 indirme, inmeyen yeniden deneniyor
+- [x] Bağlantı kopunca "Yeniden bağlanıyor" rozeti, yeni sürüm çıkınca haber
+- [x] Yazılmakta olan not sayfa kapansa da kaybolmuyor
+- [ ] Yükleme sırasında yüzde göstergesi ve iptal düğmesi
+- [ ] egui'nin kendi yazı tiplerini çıkarmak (emoji için gerekli, bilerek bırakıldı)

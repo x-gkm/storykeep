@@ -8,7 +8,7 @@ use storykeep_shared::limits;
 use uuid::Uuid;
 
 use crate::api::Api;
-use crate::images::ImageCache;
+use crate::images::{ImageCache, Source};
 use crate::lang::{t, tf};
 use crate::panels::keep_wheel;
 use crate::ui::{muted, palette, primary_button};
@@ -189,7 +189,7 @@ impl Picker {
             }
             self.found.clear();
         }
-        self.map(ui, cache, textures, api);
+        self.map(ui, cache, textures);
         ui.horizontal(|ui| {
             if ui.small_button("\u{2212}").clicked() {
                 self.zoom = self.zoom.saturating_sub(1).max(MIN_ZOOM);
@@ -236,7 +236,6 @@ impl Picker {
         ui: &mut egui::Ui,
         cache: &mut ResMut<ImageCache>,
         textures: &mut EguiUserTextures,
-        api: &Api,
     ) {
         let size = egui::vec2(ui.available_width(), 230.0);
         let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
@@ -287,7 +286,7 @@ impl Picker {
             for tx in first(center[0], half.x)..=last(center[0], half.x) {
                 let (z, x) = (self.zoom, tx.rem_euclid(n));
                 let key = tile_key(z, x, ty);
-                ImageCache::load_with(cache, key, || api.load_picture(key, tile_url(z, x, ty)));
+                ImageCache::load_from(cache, key, || Source::Tile(tile_url(z, x, ty)));
                 let Some(ready) = cache.ready(key) else {
                     continue;
                 };

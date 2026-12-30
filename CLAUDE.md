@@ -48,10 +48,19 @@ contributor, editor; table in `docs/api.md`). **Ask `BoxRole::can_add` / `can_ed
 - Places (`ItemContent::Place`): maps are OpenStreetMap tiles and Nominatim searches fetched by
   the browser (`map.rs`; keep the attribution, and keep searches to a button press).
 - `Utc::now` panics in the browser: use `web::now`.
+- Logging in and "My account" are real HTML forms in `index.html` (password managers, phone
+  keyboards, screen readers), worked by `auth.rs` / `account.rs` through `web::FormEvents`; so are the loading and
+  error screens. The page's inline scripts are allowed by hash (`headers.rs`): no `eval`, no other hosts
+  than those in its `MAPS`.
+- Requests give up after a while (`web::give_up_after`); what is being written is kept in the browser
+  (`drafts.rs`); lists leave out items of a kind the client doesn't know (`api::known`).
+- Cards are drawn at the resolution they are seen at (`panels::density_for`). Upright phones get the box above
+  and one card below (`panels::is_narrow`). Test pixel density with Chrome's `--force-device-scale-factor`: its
+  device emulation leaves the canvas at 1×.
 - Every text in the client goes through `lang::t` / `lang::tf` and needs a line in
   `lang::TURKISH` (`cargo test -p storykeep-client` finds missing ones).
 - Surfaces (wood, tin, felt, cloth weave) are generated in `crates/client/src/textures.rs`; a box that
-  is neither metallic nor lacquered is wood (`Surfaces::of`).
+  is neither metallic nor lacquered is wood (`Surfaces::of`); the lining is plain velvet.
 - Shaders are compiled in the browser, and on Windows that freezes the page for seconds each.
   `src/shaders/shadows.wesl` replaces Bevy's shadows with only what the scene uses (one spot
   light); keep the number of different material / mesh-attribute combinations small.

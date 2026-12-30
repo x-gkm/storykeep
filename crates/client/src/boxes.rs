@@ -10,7 +10,7 @@ use bevy::picking::events::{PointerClick, PointerOut, PointerOver, PointerPress}
 use bevy::picking::pointer::PointerButton;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
-use storykeep_shared::{Appearance, BoxDims, BoxPlacement, BoxRole, BoxStyle, MemoryBox};
+use storykeep_shared::{Appearance, BoxDims, BoxPlacement, BoxRole, BoxStyle, MemoryBox, limits};
 use uuid::Uuid;
 
 use crate::api::Api;
@@ -20,7 +20,7 @@ use crate::camera::{
     CameraControl, CameraInput, FocusCamera, OrbitCamera, PAN_LIMIT, wheel_lines,
 };
 use crate::contents::{self, ItemFocus, LidDown, ShutLid};
-use crate::editor::{beside_box, box_card_placement};
+use crate::editor::{PendingSaves, beside_box, box_card_placement};
 use crate::model::{BoxModel, BoxModels, spawn_model};
 use crate::panels::{PanelKind, PanelPlacement};
 use crate::state::{AppState, OpenBox, Room, Selection};
@@ -31,6 +31,7 @@ pub struct BoxesPlugin;
 impl Plugin for BoxesPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<BoxEntities>()
+            .init_resource::<Renaming>()
             .init_resource::<BoxLayout>()
             .init_resource::<BoxDrag>()
             .init_resource::<KnobHover>()
@@ -64,8 +65,8 @@ impl Plugin for BoxesPlugin {
             .add_systems(OnExit(AppState::Room), despawn_all_boxes)
             .add_systems(
                 EguiPrimaryContextPass,
-                name_tags
-                    .in_set(UiSet::Background)
+                name_plate
+                    .in_set(UiSet::Overlay)
                     .run_if(in_state(AppState::Room)),
             );
     }
@@ -388,9 +389,10 @@ fn drag_box(
         // Let go (or a second finger came down: a pinch that began on the box).
         control.grabbed = false;
         if d.moved
-            && let Some(b) = room.get(d.id)
+            && let Some(placement) = room.get(d.id).map(|b| b.placement)
         {
-            api.place_box(d.id, b.placement.as_ref());
+            *room.placing.entry(d.id).or_default() += 1;
+            api.place_box(d.id, placement.as_ref());
         }
         drag.0 = None;
         return;
@@ -764,6 +766,7 @@ fn focus_selected_box(
     selection: Res<Selection>,
     room: Res<Room>,
     layout: Res<BoxLayout>,
+    camera: Single<&Camera, With<OrbitCamera>>,
     mut last: Local<Option<Uuid>>,
     mut focus: MessageWriter<FocusCamera>,
 ) {
@@ -775,7 +778,15 @@ fn focus_selected_box(
         .selected
         .and_then(|id| Some((room.get(id)?, layout.position(id)?)))
     {
-        focus.write(box_view(b, at));
+        focus.write(if crate::panels::is_narrow(&camera) {
+            // The box in the upper half, its card below it.
+            FocusCamera {
+                target: Vec3::new(at.x, 0.0, at.z + 0.95),
+                distance: 4.4,
+            }
+        } else {
+            box_view(b, at)
+        });
     }
 }
 
@@ -784,6 +795,7 @@ fn frame_table_on_load(
     room: Res<Room>,
     layout: Res<BoxLayout>,
     selection: Res<Selection>,
+    camera: Single<&Camera, With<OrbitCamera>>,
     mut last: Local<Option<Uuid>>,
     mut focus: MessageWriter<FocusCamera>,
 ) {
@@ -791,7 +803,11 @@ fn frame_table_on_load(
     if *last != now {
         *last = now;
         if selection.selected.is_none() {
-            focus.write(table_view(&room, &layout));
+            let mut view = table_view(&room, &layout);
+            if crate::panels::is_narrow(&camera) {
+                view.distance *= 1.5;
+            }
+            focus.write(view);
         }
     }
 }
@@ -1140,92 +1156,157 @@ fn animate_boxes(
     }
 }
 
-/// The paper name tag in front of the box (painted behind all other UI).
-fn name_tags(
+/// The name plate in front of the box. Clicking it renames the box, there and then.
+fn name_plate(
     mut contexts: EguiContexts,
-    room: Res<Room>,
+    mut room: ResMut<Room>,
     selection: Res<Selection>,
     entities: Res<BoxEntities>,
     camera: Single<(&Camera, &GlobalTransform), With<OrbitCamera>>,
     roots: Query<&GlobalTransform, With<BoxRoot>>,
     presence: Res<crate::presence::Presence>,
     session: Res<crate::state::Session>,
+    mut renaming: ResMut<Renaming>,
+    mut saves: ResMut<PendingSaves>,
+    time: Res<Time>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
-    let painter = ctx.layer_painter(egui::LayerId::background());
     let (camera, cam_gt) = *camera;
-    // While the box is open its card has the stage: no tag.
-    if let Some(b) = room.on_table()
-        && selection.selected.is_none()
+    // While the box is open its card has the stage.
+    if selection.selected.is_some() {
+        return Ok(());
+    }
+    let Some(b) = room.on_table() else {
+        return Ok(());
+    };
+    let Some(root) = entities.0.get(&b.id).and_then(|e| roots.get(e.root).ok()) else {
+        return Ok(());
+    };
+    let d = dims_of(b);
+    // It hangs just below the box as you see it, from whatever side you look and however
+    // it is turned: under the lowest of its corners on screen.
+    let (hw, hd, top) = (d.width * 0.5, d.depth * 0.5, d.height + d.lid_height);
+    let mut corners = Vec::with_capacity(8);
+    for (x, y, z) in [-1.0, 1.0]
+        .into_iter()
+        .flat_map(|x| [0.0, top].map(move |y| (x, y)))
+        .flat_map(|(x, y)| [-1.0, 1.0].map(move |z| (x, y, z)))
     {
-        let Some(root) = entities.0.get(&b.id).and_then(|e| roots.get(e.root).ok()) else {
-            return Ok(());
-        };
-        let d = dims_of(b);
-        // The tag hangs just below the box as you see it, from whatever side you look
-        // and however it is turned: under the lowest of its corners on screen.
-        let (hw, hd, top) = (d.width * 0.5, d.depth * 0.5, d.height + d.lid_height);
-        let mut corners = Vec::with_capacity(8);
-        for (x, y, z) in [-1.0, 1.0]
-            .into_iter()
-            .flat_map(|x| [0.0, top].map(move |y| (x, y)))
-            .flat_map(|(x, y)| [-1.0, 1.0].map(move |z| (x, y, z)))
-        {
-            let world = root.transform_point(Vec3::new(x * hw, y, z * hd));
-            if let Ok(p) = camera.world_to_viewport(cam_gt, world) {
-                corners.push(p);
-            }
+        let world = root.transform_point(Vec3::new(x * hw, y, z * hd));
+        if let Ok(p) = camera.world_to_viewport(cam_gt, world) {
+            corners.push(p);
         }
-        if corners.len() < 8 {
-            return Ok(());
-        }
-        let (left, right, bottom) = corners
-            .iter()
-            .fold((f32::MAX, f32::MIN, f32::MIN), |(l, r, b), p| {
-                (l.min(p.x), r.max(p.x), b.max(p.y))
+    }
+    if corners.len() < 8 {
+        return Ok(());
+    }
+    let (left, right, bottom) = corners
+        .iter()
+        .fold((f32::MAX, f32::MIN, f32::MIN), |(l, r, b), p| {
+            (l.min(p.x), r.max(p.x), b.max(p.y))
+        });
+    let mut more = Vec::new();
+    if b.role != BoxRole::Owner {
+        more.push(tf("from {}", &[&b.owner.display_name]));
+    }
+    if let Some(seal) = b.seal.filter(|s| s.is_shut()) {
+        more.push(crate::capsule::tag(&seal));
+    }
+    more.extend(presence.line(b.id, &session));
+    let (id, name, may_rename) = (b.id, b.name.clone(), b.role.can_edit());
+
+    let mut new_name = None;
+    egui::Area::new(egui::Id::new("name-plate"))
+        .fixed_pos(egui::pos2((left + right) * 0.5, bottom + 6.0))
+        .pivot(egui::Align2::CENTER_TOP)
+        .constrain(false)
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            crate::ui::leather(4).show(ui, |ui| {
+                ui.visuals_mut().override_text_color = Some(palette::CREAM);
+                ui.horizontal(|ui| {
+                    if renaming.is(id) {
+                        ui.set_min_width(210.0);
+                        new_name = renaming.field(ui, 18.0);
+                    } else if may_rename {
+                        if crate::ui::rename_title(ui, &name, 18.0, palette::CREAM, 260.0) {
+                            renaming.start(id, &name);
+                        }
+                    } else {
+                        ui.label(egui::RichText::new(&name).font(egui::FontId::new(
+                            18.0,
+                            crate::ui::heading_family(),
+                        )));
+                    }
+                    for text in &more {
+                        ui.label(
+                            egui::RichText::new(format!("\u{00b7} {text}"))
+                                .size(13.0)
+                                .color(palette::PAPER_EDGE),
+                        );
+                    }
+                });
             });
-        let screen = Vec2::new((left + right) * 0.5, bottom + 16.0);
-        let emphasized = selection.hovered == Some(b.id);
-        let mut text = b.name.clone();
-        if b.role != BoxRole::Owner {
-            text.push_str("  \u{00b7} ");
-            text.push_str(&tf("from {}", &[&b.owner.display_name]));
-        }
-        if let Some(seal) = b.seal.filter(|s| s.is_shut()) {
-            text.push_str("  \u{00b7} ");
-            text.push_str(&crate::capsule::tag(&seal));
-        }
-        if let Some(here) = presence.line(b.id, &session) {
-            text.push_str("  \u{00b7} ");
-            text.push_str(&here);
-        }
-        let font = egui::FontId::new(
-            if emphasized { 19.0 } else { 17.0 },
-            crate::ui::heading_family(),
-        );
-        let galley = painter.layout_no_wrap(text, font, palette::INK);
-        let pos = egui::pos2(screen.x, screen.y);
-        let rect = egui::Rect::from_center_size(pos, galley.size() + egui::vec2(20.0, 6.0));
-        painter.rect_filled(
-            rect.translate(egui::vec2(0.0, 3.0)),
-            3.0,
-            egui::Color32::from_black_alpha(80),
-        );
-        painter.rect_filled(rect, 3.0, palette::PAPER);
-        painter.rect_stroke(
-            rect,
-            3.0,
-            egui::Stroke::new(
-                1.0,
-                if emphasized {
-                    palette::BRASS
-                } else {
-                    palette::PAPER_EDGE
-                },
-            ),
-            egui::StrokeKind::Inside,
-        );
-        painter.galley(rect.min + egui::vec2(10.0, 3.0), galley, palette::INK);
+        });
+    if let Some(new) = new_name
+        && let Some(b) = room.get_mut(id)
+    {
+        rename(b, new, &mut saves, time.elapsed_secs_f64());
     }
     Ok(())
+}
+
+/// Gives the box another name (saved like the rest of its looks).
+pub fn rename(b: &mut MemoryBox, name: String, saves: &mut PendingSaves, now: f64) {
+    if name != b.name {
+        let old = b.clone();
+        b.name = name;
+        saves.mark(&old, b, now);
+    }
+}
+
+/// The box being renamed in place, and its name so far.
+#[derive(Resource, Default)]
+pub struct Renaming {
+    id: Option<Uuid>,
+    text: String,
+    /// The field is new: it still has to take the keyboard.
+    fresh: bool,
+}
+
+impl Renaming {
+    pub fn is(&self, id: Uuid) -> bool {
+        self.id == Some(id)
+    }
+
+    pub fn start(&mut self, id: Uuid, name: &str) {
+        *self = Self {
+            id: Some(id),
+            text: name.to_owned(),
+            fresh: true,
+        };
+    }
+
+    /// The field to type it in. Returns the new name when done; Escape leaves the old one.
+    pub fn field(&mut self, ui: &mut egui::Ui, size: f32) -> Option<String> {
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut self.text)
+                .font(egui::FontId::new(size, crate::ui::heading_family()))
+                .text_color(palette::INK)
+                .char_limit(limits::BOX_NAME_MAX)
+                .desired_width(200.0),
+        );
+        if self.fresh {
+            self.fresh = false;
+            r.request_focus();
+            return None;
+        }
+        if !r.lost_focus() {
+            return None;
+        }
+        self.id = None;
+        let name = self.text.trim();
+        let keep = ui.input(|i| i.key_pressed(egui::Key::Escape)) || name.is_empty();
+        (!keep).then(|| name.to_owned())
+    }
 }

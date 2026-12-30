@@ -8,6 +8,8 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 #[cfg(target_arch = "wasm32")]
+mod account;
+#[cfg(target_arch = "wasm32")]
 mod api;
 #[cfg(target_arch = "wasm32")]
 mod auth;
@@ -20,6 +22,8 @@ mod capsule;
 #[cfg(target_arch = "wasm32")]
 mod contents;
 #[cfg(target_arch = "wasm32")]
+mod drafts;
+#[cfg(target_arch = "wasm32")]
 mod editor;
 #[cfg(target_arch = "wasm32")]
 mod images;
@@ -28,6 +32,8 @@ mod items;
 #[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod lang;
+#[cfg(target_arch = "wasm32")]
+mod keys;
 #[cfg(target_arch = "wasm32")]
 mod live;
 #[cfg(target_arch = "wasm32")]
@@ -102,7 +108,13 @@ fn main() {
             panels::PanelsPlugin,
             people::PeoplePlugin,
         ))
-        .add_plugins((presence::PresencePlugin, quality::QualityPlugin))
+        .add_plugins((
+            presence::PresencePlugin,
+            quality::QualityPlugin,
+            account::AccountPlugin,
+            drafts::DraftsPlugin,
+            keys::KeysPlugin,
+        ))
         .run();
 }
 

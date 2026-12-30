@@ -2,12 +2,15 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#0b0605" />
+    <meta name="description" content="Memory boxes to keep and share." />
     <title>Storykeep</title>
     <link data-trunk rel="copy-dir" href="assets" />
-    <link data-trunk rel="rust" data-wasm-opt="z" data-bin="storykeep-client" />
+    <link data-trunk rel="rust" data-wasm-opt="z" data-bin="storykeep-client" data-initializer="initializer.js" />
     <style>
+      @font-face { font-family: Lato; src: url("assets/fonts/Lato.ttf"); font-display: swap; }
+      @font-face { font-family: Kalam; src: url("assets/fonts/Kalam.ttf"); font-weight: 700; font-display: swap; }
       html, body {
         margin: 0;
         padding: 0;
@@ -15,8 +18,10 @@
         height: 100%;
         overflow: hidden;
         background: #0b0605;
-        font-family: system-ui, sans-serif;
+        font: 15px Lato, system-ui, sans-serif;
+        color: #34261e;
       }
+      [hidden] { display: none !important; }
       #storykeep {
         display: block;
         width: 100%;
@@ -29,8 +34,11 @@
         position: fixed;
         inset: 0;
         display: flex;
+        flex-direction: column;
+        gap: 14px;
         align-items: center;
         justify-content: center;
+        text-align: center;
         color: #d9b99a;
         font-size: 18px;
         letter-spacing: 0.04em;
@@ -44,22 +52,188 @@
           url("assets/textures/tablecloth.svg") center / 220px repeat,
           #0b0605;
       }
+      #loading small { font-size: 13px; min-height: 1.4em; opacity: 0.85; }
+      #loading i {
+        width: 180px; height: 3px; border-radius: 2px;
+        background: linear-gradient(90deg, #3a1d18 25%, #d9b99a 50%, #3a1d18 75%) 0 / 200% 100%;
+        animation: slide 1.6s linear infinite;
+      }
+      @keyframes slide { from { background-position: 200% 0; } to { background-position: 0 0; } }
       #storykeep:not([data-loading]) ~ #loading { display: none; }
+
+      /* Forms are real ones, over the scene: password managers, phone keyboards and screen
+         readers don't work with text drawn on a canvas. They look like its paper cards. */
+      .over {
+        position: fixed; inset: 0; display: flex; padding: 16px; box-sizing: border-box;
+        overflow: auto; pointer-events: none;
+      }
+      .paper {
+        margin: auto; width: min(400px, 100%); box-sizing: border-box; padding: 22px 24px;
+        pointer-events: auto; border: 1px solid #c9a86a; border-radius: 12px;
+        background: linear-gradient(160deg, #faf4e8, #efe4cf);
+        box-shadow: 0 14px 40px rgba(0, 0, 0, 0.6), inset 0 0 0 1px rgba(255, 255, 255, 0.5);
+      }
+      .paper h1 { margin: 0; font: 700 27px/1.2 Kalam, cursive; }
+      .paper h2 { margin: 20px 0 4px; font-size: 15px; color: #8c261a; }
+      .paper .sub { margin: 2px 0 14px; font-size: 12px; letter-spacing: 0.12em; color: #695848; }
+      .paper label { display: block; margin: 10px 0 3px; font-size: 14px; }
+      .paper input {
+        width: 100%; box-sizing: border-box; padding: 9px 10px; font: 16px Lato, system-ui, sans-serif;
+        color: inherit; background: #fffcf6; border: 1px solid #b9a682; border-radius: 6px;
+      }
+      .paper :is(input, button):focus-visible { outline: 2px solid #b08846; outline-offset: 1px; }
+      .paper p { margin: 6px 0; font-size: 13px; color: #695848; }
+      .paper .error { color: #a8321f; font-size: 14px; min-height: 1.2em; }
+      .paper .good { color: #3f6b2e; font-size: 14px; }
+      .paper .row { display: flex; gap: 10px; justify-content: space-between; margin-top: 14px; flex-wrap: wrap; }
+      .paper button {
+        padding: 9px 14px; font: 15px Lato, system-ui, sans-serif; color: inherit; cursor: pointer;
+        background: #fcf7ee; border: 1px solid #b9a682; border-radius: 6px;
+      }
+      .paper button:hover { background: #f4e8d4; }
+      .paper button.main { color: #fcf0e2; background: #8c261a; border-color: #601810; font-weight: 700; }
+      .paper button.main:hover { background: #a02d20; }
+      .paper button.plain { padding: 4px 2px; border: 0; background: none; color: #695848; font-size: 14px; }
+      .paper button:disabled { opacity: 0.55; cursor: default; }
+      #trouble { background: rgba(11, 6, 5, 0.82); pointer-events: auto; z-index: 10; }
+      #said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
     </style>
   </head>
   <body>
     <!-- Right-drag turns the camera: no context menu. -->
-    <canvas id="storykeep" data-loading tabindex="0" oncontextmenu="return false"></canvas>
-    <div id="loading">opening storykeep&hellip;</div>
+    <canvas id="storykeep" data-loading tabindex="0" oncontextmenu="return false"
+      role="application" aria-label="Storykeep"></canvas>
+    <div id="loading" role="status">
+      <span id="loading-text">opening storykeep&hellip;</span><i></i><small id="loading-more"></small>
+    </div>
+
+    <!-- Filled in and worked by `auth.rs`. -->
+    <div class="over" id="auth" hidden>
+      <form class="paper" id="auth-form" method="post">
+        <h1 id="auth-title"></h1>
+        <div class="sub" id="auth-sub"></div>
+        <label for="auth-username" id="auth-username-label"></label>
+        <input id="auth-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required />
+        <label for="auth-password" id="auth-password-label"></label>
+        <input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="256" required />
+        <div id="auth-more" hidden>
+          <label for="auth-display" id="auth-display-label"></label>
+          <input id="auth-display" name="name" autocomplete="nickname" maxlength="64" />
+          <label for="auth-find" id="auth-find-label"></label>
+          <input id="auth-find" name="find-name" autocomplete="off" maxlength="64" />
+          <p id="auth-find-hint"></p>
+        </div>
+        <div class="error" id="auth-error" role="alert"></div>
+        <div class="row">
+          <button type="button" id="auth-switch"></button>
+          <button type="submit" class="main" id="auth-submit"></button>
+        </div>
+        <button type="button" class="plain" id="auth-language"></button>
+        <p id="auth-forgot"></p>
+      </form>
+    </div>
+
+    <!-- Filled in and worked by `account.rs`. -->
+    <div class="over" id="account" hidden>
+      <div class="paper" role="dialog" aria-labelledby="account-title">
+        <h1 id="account-title"></h1>
+        <div class="sub" id="account-sub"></div>
+        <div class="error" id="account-error" role="alert"></div>
+        <div class="good" id="account-good" role="status"></div>
+        <form id="account-password-form" method="post">
+          <h2 id="account-password-title"></h2>
+          <input id="account-username" name="username" autocomplete="username" hidden />
+          <label for="account-current" id="account-current-label"></label>
+          <input id="account-current" name="current-password" type="password" autocomplete="current-password" maxlength="256" required />
+          <label for="account-new" id="account-new-label"></label>
+          <input id="account-new" name="new-password" type="password" autocomplete="new-password" maxlength="256" required />
+          <div class="row"><span></span><button type="submit" class="main" id="account-change"></button></div>
+        </form>
+        <h2 id="account-devices-title"></h2>
+        <button type="button" id="account-sign-out"></button>
+        <form id="account-delete-form" method="post">
+          <h2 id="account-delete-title"></h2>
+          <p id="account-delete-hint"></p>
+          <input id="account-delete-password" name="password" type="password" autocomplete="off" maxlength="256" required />
+          <div class="row"><button type="submit" id="account-delete"></button>
+            <button type="button" id="account-close"></button></div>
+        </form>
+      </div>
+    </div>
+
+    <div class="over" id="trouble" role="alertdialog" aria-labelledby="trouble-text" hidden>
+      <div class="paper">
+        <h1 id="trouble-title"></h1>
+        <p id="trouble-text"></p>
+        <div class="row"><span></span><button class="main" id="trouble-reload"></button></div>
+      </div>
+    </div>
+    <!-- What happens in the scene, for screen readers (`web::say`). -->
+    <div id="said" aria-live="polite"></div>
     <script>
-      // The same choice as `web::restore_language`.
-      try {
-        const lang = localStorage.getItem("storykeep-language") || navigator.language || "en";
-        if (lang.startsWith("tr")) {
-          document.documentElement.lang = "tr";
-          document.getElementById("loading").textContent = "storykeep a\u00e7\u0131l\u0131yor\u2026";
-        }
-      } catch (e) { /* no storage: English */ }
+      window.storykeep = (function () {
+        const $ = (id) => document.getElementById(id);
+        // The same choice as `web::restore_language`.
+        let turkish = false;
+        try {
+          turkish = (localStorage.getItem("storykeep-language") || navigator.language || "").startsWith("tr");
+        } catch (e) { /* no storage: English */ }
+        document.documentElement.lang = turkish ? "tr" : "en";
+        const say = (en, tr) => (turkish ? tr : en);
+        $("loading-text").textContent = say("opening storykeep\u2026", "storykeep a\u00e7\u0131l\u0131yor\u2026");
+        let started = false;
+        const slow = setTimeout(() => {
+          $("loading-text").textContent = say(
+            "This is taking longer than usual\u2026", "Bu her zamankinden uzun s\u00fcr\u00fcyor\u2026");
+        }, 20000);
+        const trouble = (kind) => {
+          clearTimeout(slow);
+          // The first thing to go wrong explains the rest.
+          if (!$("trouble").hidden) return;
+          $("trouble-title").textContent = say("Something went wrong", "Bir \u015feyler ters gitti");
+          $("trouble-text").textContent = {
+            graphics: say(
+              "Your browser can't draw 3D here (WebGL 2). Turn on hardware acceleration in its settings, update it, or try another browser.",
+              "Taray\u0131c\u0131n burada 3B \u00e7izemiyor (WebGL 2). Ayarlar\u0131ndan donan\u0131m h\u0131zland\u0131rmay\u0131 a\u00e7, taray\u0131c\u0131y\u0131 g\u00fcncelle veya ba\u015fka bir taray\u0131c\u0131 dene."),
+            load: say(
+              "Storykeep could not be loaded. Check your connection and try again.",
+              "Storykeep y\u00fcklenemedi. Ba\u011flant\u0131n\u0131 kontrol edip tekrar dene."),
+            crash: say(
+              "Storykeep has stopped. Your boxes are safe: reload the page to go on.",
+              "Storykeep durdu. Kutular\u0131n g\u00fcvende: devam etmek i\u00e7in sayfay\u0131 yenile."),
+          }[kind];
+          $("trouble-reload").textContent = say("Reload", "Yenile");
+          $("trouble").hidden = false;
+          $("trouble-reload").focus();
+        };
+        $("trouble-reload").addEventListener("click", () => location.reload());
+
+        if (!document.createElement("canvas").getContext("webgl2")) trouble("graphics");
+        $("storykeep").addEventListener("webglcontextlost", () => trouble("crash"));
+        const fatal = (e) => e instanceof WebAssembly.RuntimeError;
+        window.addEventListener("error", (e) => {
+          // A script that didn't arrive, or the program crashing.
+          if (e.target && e.target.tagName === "SCRIPT") trouble("load");
+          else if (fatal(e.error)) trouble("crash");
+        }, true);
+        window.addEventListener("unhandledrejection", (e) => {
+          // (The window library stops its set-up code by throwing.)
+          if (fatal(e.reason)) trouble("crash");
+          else if (!started && !/control flow/.test(String(e.reason))) trouble("load");
+        });
+        return {
+          trouble,
+          arrived: (bytes) => {
+            if (!started) $("loading-more").textContent = (bytes / 1048576).toFixed(0) + " MB";
+          },
+          // The first pictures are on screen.
+          started: () => {
+            started = true;
+            clearTimeout(slow);
+            $("storykeep").removeAttribute("data-loading");
+          },
+        };
+      })();
       // Zooming is for the scene, not the page. Ctrl + wheel, which is also how browsers
       // report a trackpad pinch, would scale the whole page; Safari has gesture events.
       (function () {
@@ -69,7 +243,7 @@
         window.addEventListener("keydown", key, true);
         window.addEventListener("keyup", key, true);
         window.addEventListener("blur", () => { ctrl = false; });
-        window.addEventListener("wheel", (e) => {
+        canvas.addEventListener("wheel", (e) => {
           e.preventDefault();
           // A pinch (no Ctrl key down) comes in much smaller steps than a wheel: pass it
           // on enlarged, so that the scene grows as much as the fingers spread.
@@ -82,15 +256,8 @@
           }
         }, { capture: true, passive: false });
         for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
-          document.addEventListener(type, (e) => e.preventDefault(), { passive: false });
+          canvas.addEventListener(type, (e) => e.preventDefault(), { passive: false });
         }
-      })();
-      // Hide the loading hint once Bevy has sized the canvas (it sets width/height).
-      (function () {
-        const canvas = document.getElementById("storykeep");
-        const done = () => canvas.removeAttribute("data-loading");
-        new MutationObserver((_, obs) => { done(); obs.disconnect(); })
-          .observe(canvas, { attributes: true, attributeFilter: ["width", "height", "style"] });
       })();
     </script>
   </body>

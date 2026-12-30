@@ -19,8 +19,10 @@ use crate::api::{Api, ApiReply};
 use crate::editor;
 use crate::lang::{self, Lang, t, tf};
 use crate::panels::{PanelContext, PanelKind, Panels};
+use crate::account::Account;
+use crate::auth::SessionCheck;
 use crate::presence::Presence;
-use crate::state::{AppState, Room, Selection, Session, Toasts, Undo};
+use crate::state::{AppState, Room, Selection, Session, Toast, Toasts, Undo};
 use crate::web;
 
 /// Screen-space drawing order within the primary egui pass.
@@ -68,6 +70,17 @@ fn switch_box(room: &mut Room, selection: &mut Selection, id: Uuid) {
     room.put_on_table(id);
 }
 
+impl UiToggles {
+    pub fn toggle_menu(&mut self) {
+        self.menu_open = !self.menu_open;
+    }
+
+    /// False if it wasn't open.
+    pub fn close_menu(&mut self) -> bool {
+        std::mem::take(&mut self.menu_open)
+    }
+}
+
 pub struct UiPlugin;
 
 impl Plugin for UiPlugin {
@@ -93,6 +106,7 @@ impl Plugin for UiPlugin {
                     logo_and_menu,
                     box_switcher.run_if(in_state(AppState::Room)),
                     toasts,
+                    connection_badge.run_if(in_state(AppState::Room)),
                     boot_overlay,
                 )
                     .in_set(UiSet::Overlay),
@@ -113,12 +127,14 @@ pub mod palette {
     pub const FIELD: Color32 = Color32::from_rgb(255, 252, 246);
     pub const FIELD_EDGE: Color32 = Color32::from_rgb(208, 192, 166);
     pub const INK: Color32 = Color32::from_rgb(52, 38, 30);
-    pub const MUTED: Color32 = Color32::from_rgb(128, 110, 92);
+    pub const MUTED: Color32 = Color32::from_rgb(105, 88, 72);
     /// Lacquer red of primary buttons.
     pub const ACCENT: Color32 = Color32::from_rgb(140, 38, 26);
     pub const ACCENT_TEXT: Color32 = Color32::from_rgb(252, 240, 226);
     pub const BRASS: Color32 = Color32::from_rgb(176, 136, 70);
     pub const ERROR: Color32 = Color32::from_rgb(168, 50, 31);
+    /// Name plates.
+    pub const LEATHER: Color32 = Color32::from_rgb(50, 25, 19);
     /// Logo on the dark tablecloth.
     pub const CREAM: Color32 = Color32::from_rgb(240, 228, 208);
 }
@@ -136,11 +152,11 @@ fn fonts() -> egui::FontDefinitions {
     use std::sync::Arc;
     let mut fonts = egui::FontDefinitions::default();
     for (name, bytes) in [
-        ("lato", &include_bytes!("../fonts/Lato-Regular.ttf")[..]),
-        ("kalam", &include_bytes!("../fonts/Kalam-Bold.ttf")[..]),
+        ("lato", &include_bytes!("../assets/fonts/Lato.ttf")[..]),
+        ("kalam", &include_bytes!("../assets/fonts/Kalam.ttf")[..]),
         (
             "great_vibes",
-            &include_bytes!("../fonts/GreatVibes-Regular.ttf")[..],
+            &include_bytes!("../assets/fonts/GreatVibes.ttf")[..],
         ),
     ] {
         fonts
@@ -223,7 +239,7 @@ pub fn apply_theme(ctx: &egui::Context) {
             ),
             (
                 TextStyle::Small,
-                FontId::new(11.5, FontFamily::Proportional),
+                FontId::new(12.5, FontFamily::Proportional),
             ),
             (
                 TextStyle::Monospace,
@@ -279,6 +295,60 @@ pub fn title(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).font(egui::FontId::new(27.0, heading_family())));
 }
 
+/// A title that can be changed: with a pencil, and true if either was clicked. A long name
+/// is cut off at `room`.
+pub fn rename_title(
+    ui: &mut egui::Ui,
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+    room: f32,
+) -> bool {
+    let font = egui::FontId::new(size, heading_family());
+    let galley = egui::WidgetText::from(egui::RichText::new(text).font(font).color(color))
+        .into_galley(ui, Some(egui::TextWrapMode::Truncate), room, egui::TextStyle::Heading);
+    let pencil = size * 0.62;
+    let wanted = egui::vec2(galley.size().x + 10.0 + pencil, galley.size().y);
+    let (rect, r) = ui.allocate_exact_size(wanted, egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    let line = if r.hovered() || r.has_focus() {
+        palette::BRASS
+    } else {
+        color.gamma_multiply(0.55)
+    };
+    let painter = ui.painter();
+    painter.galley(rect.min, galley, color);
+    // The pencil: its shaft slanting up to the right, and its tip.
+    let at = |x: f32, y: f32| {
+        egui::pos2(rect.right() - pencil, rect.center().y - pencil * 0.5)
+            + egui::vec2(x, y) * pencil
+    };
+    let stroke = egui::Stroke::new(1.4, line);
+    painter.add(egui::Shape::closed_line(
+        vec![at(0.18, 0.62), at(0.72, 0.08), at(0.92, 0.28), at(0.38, 0.82), at(0.08, 0.92)],
+        stroke,
+    ));
+    painter.line_segment([at(0.6, 0.2), at(0.8, 0.4)], stroke);
+    r.on_hover_cursor(egui::CursorIcon::Text)
+        .on_hover_text(t("Rename"))
+        .clicked()
+}
+
+/// A strip of dark leather edged with brass: what is written on the table itself.
+pub fn leather(radius: u8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette::LEATHER)
+        .stroke(egui::Stroke::new(1.2, palette::BRASS))
+        .corner_radius(radius)
+        .inner_margin(egui::Margin::symmetric(12, 4))
+        .shadow(egui::Shadow {
+            offset: [0, 3],
+            blur: 9,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(120),
+        })
+}
+
 /// Field label above an input.
 pub fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(13.0).color(palette::INK));
@@ -291,23 +361,11 @@ pub fn muted(text: impl Into<String>) -> egui::RichText {
 
 /// `"2026-01-31"` style date for item metadata.
 pub fn short_date(t: &chrono::DateTime<chrono::Utc>) -> String {
-    t.format(match lang::get() {
-        Lang::En => "%Y-%m-%d",
-        Lang::Tr => "%d.%m.%Y",
-    })
-    .to_string()
-}
-
-/// A small link to the other language. True if it was clicked.
-pub fn language_link(ui: &mut egui::Ui) -> bool {
-    let other = lang::get().other();
-    let clicked = ui
-        .add(egui::Button::new(muted(other.name()).small()).frame(false))
-        .clicked();
-    if clicked {
-        web::choose_language(other);
+    let l = web::LocalTime::of(*t);
+    match lang::get() {
+        Lang::En => format!("{}-{:02}-{:02}", l.year, l.month, l.day),
+        Lang::Tr => format!("{:02}.{:02}.{}", l.day, l.month, l.year),
     }
-    clicked
 }
 
 /// My deleted boxes, as the menu lists them.
@@ -393,6 +451,7 @@ fn logo_and_menu(
     mut selection: ResMut<Selection>,
     presence: Res<Presence>,
     mut toggles: ResMut<UiToggles>,
+    mut account: ResMut<Account>,
     api: Res<Api>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -436,6 +495,14 @@ fn logo_and_menu(
             );
             if menu.clicked() {
                 toggles.menu_open = !toggles.menu_open;
+            }
+            if menu.has_focus() {
+                ui.painter().rect_stroke(
+                    hit.expand(4.0),
+                    3.0,
+                    egui::Stroke::new(1.5, palette::BRASS),
+                    egui::StrokeKind::Outside,
+                );
             }
             if menu.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -511,6 +578,10 @@ fn logo_and_menu(
                         );
                     }
                     ui.separator();
+                    if item(ui, t("My account")) {
+                        account.open(&session);
+                        toggles.menu_open = false;
+                    }
                     let other = lang::get().other();
                     if item(ui, other.name()) {
                         web::choose_language(other);
@@ -618,12 +689,8 @@ fn box_switcher(
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -22.0))
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(palette::PAPER)
-                .stroke(egui::Stroke::new(1.0, palette::PAPER_EDGE))
-                .corner_radius(16)
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .show(ui, |ui| {
+            leather(16).show(ui, |ui| {
+                    ui.visuals_mut().override_text_color = Some(palette::CREAM);
                     ui.horizontal(|ui| {
                         let mut arrow = |text: &str, tip: &'static str| {
                             let text = egui::RichText::new(text).size(20.0);
@@ -757,8 +824,11 @@ fn toasts(
     const LIFETIME: f32 = 5.0;
     /// Longer with something to click.
     const UNDO_LIFETIME: f32 = 9.0;
-    let life = |undo: &Option<Undo>| {
-        if undo.is_some() {
+    // An error stays until it is dismissed.
+    let life = |toast: &Toast| {
+        if toast.error {
+            f32::MAX
+        } else if toast.undo.is_some() {
             UNDO_LIFETIME
         } else {
             LIFETIME
@@ -776,7 +846,7 @@ fn toasts(
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             for (i, toast) in toasts.list.iter().enumerate() {
-                let fade = ((life(&toast.undo) - toast.age) / 0.4).clamp(0.0, 1.0);
+                let fade = ((life(toast) - toast.age) / 0.4).clamp(0.0, 1.0);
                 let color = if toast.error {
                     palette::ERROR
                 } else {
@@ -796,10 +866,15 @@ fn toasts(
                             ui.label(
                                 egui::RichText::new(&toast.text).color(color.gamma_multiply(fade)),
                             );
+                            let label = match toast.undo {
+                                Some(Undo::Reload) => t("Reload"),
+                                _ => t("Undo"),
+                            };
                             if let Some(undo) = toast.undo
-                                && ui.button(t("Undo")).clicked()
+                                && ui.button(label).clicked()
                             {
                                 match undo {
+                                    Undo::Reload => web::reload(),
                                     Undo::Box(id) => api.restore_box(id),
                                     Undo::Item { box_id, item_id } => {
                                         api.restore_item(box_id, item_id)
@@ -807,11 +882,19 @@ fn toasts(
                                 }
                                 dismissed = Some(i);
                             }
+                            if toast.error
+                                && ui
+                                    .add(egui::Button::new("\u{00d7}").frame(false))
+                                    .on_hover_text(t("Close"))
+                                    .clicked()
+                            {
+                                dismissed = Some(i);
+                            }
                         });
                     })
                     .response;
                 // (A click sense over the whole toast would take the button's clicks.)
-                if toast.undo.is_none() && response.interact(egui::Sense::click()).clicked() {
+                if toast.undo.is_none() && !toast.error && response.interact(egui::Sense::click()).clicked() {
                     dismissed = Some(i);
                 }
             }
@@ -822,12 +905,52 @@ fn toasts(
     for t in &mut toasts.list {
         t.age += dt;
     }
-    toasts.list.retain(|t| t.age < life(&t.undo));
+    toasts.list.retain(|t| t.age < life(t));
     ctx.request_repaint();
     Ok(())
 }
 
-fn boot_overlay(mut contexts: EguiContexts, state: Res<State<AppState>>) -> Result {
+/// A word in the corner while live updates are interrupted.
+fn connection_badge(
+    mut contexts: EguiContexts,
+    mut replies: MessageReader<ApiReply>,
+    time: Res<Time<Real>>,
+    mut lost: Local<Option<f32>>,
+) -> Result {
+    for reply in replies.read() {
+        match reply {
+            ApiReply::LiveLost => *lost = Some(0.0),
+            ApiReply::LiveConnected => *lost = None,
+            _ => {}
+        }
+    }
+    let Some(since) = lost.as_mut() else {
+        return Ok(());
+    };
+    *since += time.delta_secs();
+    // Most of the time it is back before anybody would notice.
+    if *since < 1.5 {
+        return Ok(());
+    }
+    egui::Area::new(egui::Id::new("connection"))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 16.0))
+        .show(contexts.ctx_mut()?, |ui| {
+            leather(12).show(ui, |ui| {
+                    ui.visuals_mut().override_text_color = Some(palette::CREAM);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(13.0).color(palette::BRASS));
+                        ui.label(t("Reconnecting\u{2026}"));
+                    });
+                });
+        });
+    Ok(())
+}
+
+fn boot_overlay(
+    mut contexts: EguiContexts,
+    state: Res<State<AppState>>,
+    check: Res<SessionCheck>,
+) -> Result {
     if *state.get() != AppState::Boot {
         return Ok(());
     }
@@ -838,7 +961,12 @@ fn boot_overlay(mut contexts: EguiContexts, state: Res<State<AppState>>) -> Resu
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().color(palette::CREAM));
                 ui.label(
-                    egui::RichText::new(t("Opening your keepsakes\u{2026}")).color(palette::CREAM),
+                    egui::RichText::new(if check.failing() {
+                        t("The server can't be reached. Trying again\u{2026}")
+                    } else {
+                        t("Opening your keepsakes\u{2026}")
+                    })
+                    .color(palette::CREAM),
                 );
             });
         });

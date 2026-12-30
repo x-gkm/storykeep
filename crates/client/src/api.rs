@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use storykeep_shared::{
        BoxDetail, BoxItem, BoxPlacement, BoxPresence, BoxRole, CommentRequest, PresenceRequest,
-    ImageUsage, SealRequest, TrashedBox, TrashedItem, ConnectRequest, Connection, CreateBoxRequest,
+    ChangePasswordRequest, DeleteAccountRequest, ImageUsage, SealRequest, TrashedBox, TrashedItem, ConnectRequest, Connection, CreateBoxRequest,
     CreateItemRequest, ImageInfo, ItemTransform, LoginRequest, Me, MemoryBox, PublicUser,
     RegisterRequest, ServerEvent, ShareRequest, UpdateBoxRequest, UpdateItemRequest,
 };
@@ -99,6 +99,9 @@ pub enum ApiReply {
     },
     /// How much my photos take up.
     ImageUsage(ApiResult<ImageUsage>),
+    PasswordChanged(ApiResult<()>),
+    SignedOutElsewhere(ApiResult<()>),
+    AccountDeleted(ApiResult<()>),
     /// My deleted boxes.
     Trash(ApiResult<Vec<TrashedBox>>),
     BoxRestored(ApiResult<MemoryBox>),
@@ -113,7 +116,13 @@ pub enum ApiReply {
     /// Who has which of my boxes open.
     Presence(ApiResult<Vec<BoxPresence>>),
 
-    /// An item was moved (`PUT …/transform`) or given a heart.
+    /// An item was moved (`PUT …/transform`).
+    ItemMoved {
+        box_id: Uuid,
+        item_id: Uuid,
+        result: ApiResult<BoxItem>,
+    },
+    /// An item was given a heart, or its letter opened.
     ItemPlaced {
         box_id: Uuid,
         result: ApiResult<BoxItem>,
@@ -144,6 +153,10 @@ pub enum ApiReply {
     Live(ServerEvent),
     /// The live socket is open and requests carry its id.
     LiveConnected,
+    /// The live socket dropped; it is being opened again.
+    LiveLost,
+    /// The server has a newer client than this one.
+    Outdated,
     /// The live socket is back after dropping: events may have been missed, so
     /// everything shown is fetched again.
     LiveReconnected,
@@ -198,6 +211,22 @@ async fn send_json<T: DeserializeOwned>(method: &str, path: &str, body: Body) ->
     };
     serde_json::from_str(text)
         .map_err(|e| HttpFailure::network(format!("Unexpected server response: {e}")))
+}
+
+/// `value` as a `T`, or nothing if it is of a kind this client doesn't know yet: a tab left
+/// open while the server got newer shows the rest.
+fn known<T: DeserializeOwned>(value: serde_json::Value) -> Option<T> {
+    serde_json::from_value(value)
+        .inspect_err(|e| warn!("left out something unknown: {e}"))
+        .ok()
+}
+
+/// Leaves items of an unknown kind out of the list `key` of `object`.
+fn known_items(mut object: serde_json::Value, key: &str) -> serde_json::Value {
+    if let Some(items) = object.get_mut(key).and_then(|v| v.as_array_mut()) {
+        items.retain(|i| known::<BoxItem>(i.clone()).is_some());
+    }
+    object
 }
 
 impl Api {
@@ -277,7 +306,12 @@ impl Api {
             "/api/boxes".into(),
             Body::Empty,
             Auth::Required,
-            ApiReply::Boxes,
+            |result: ApiResult<Vec<serde_json::Value>>| {
+                ApiReply::Boxes(result.map(|boxes| {
+                    let boxes = boxes.into_iter().map(|b| known_items(b, "on_lid"));
+                    boxes.filter_map(known).collect()
+                }))
+            },
         );
     }
 
@@ -329,7 +363,14 @@ impl Api {
             format!("/api/boxes/{id}"),
             Body::Empty,
             Auth::Required,
-            move |result| ApiReply::BoxDetail { id, result },
+            move |result: ApiResult<serde_json::Value>| ApiReply::BoxDetail {
+                id,
+                result: result.and_then(|detail| {
+                    let detail = known_items(known_items(detail, "on_lid"), "items");
+                    serde_json::from_value(detail)
+                        .map_err(|e| HttpFailure::network(format!("Unexpected server response: {e}")))
+                }),
+            },
         );
     }
 
@@ -390,7 +431,11 @@ impl Api {
             format!("/api/boxes/{box_id}/items/{item_id}/transform"),
             json(transform),
             Auth::Required,
-            move |result| ApiReply::ItemPlaced { box_id, result },
+            move |result| ApiReply::ItemMoved {
+                box_id,
+                item_id,
+                result,
+            },
         );
     }
 
@@ -436,6 +481,38 @@ impl Api {
             Body::Empty,
             Auth::Required,
             move |result| ApiReply::ItemPlaced { box_id, result },
+        );
+    }
+
+    // --- my account ---------------------------------------------------------------------
+
+    pub fn change_password(&self, current: String, new: String) {
+        self.spawn(
+            "POST",
+            "/api/me/password".into(),
+            json(&ChangePasswordRequest { current, new }),
+            Auth::Required,
+            ApiReply::PasswordChanged,
+        );
+    }
+
+    pub fn sign_out_elsewhere(&self) {
+        self.spawn(
+            "DELETE",
+            "/api/me/sessions".into(),
+            Body::Empty,
+            Auth::Required,
+            ApiReply::SignedOutElsewhere,
+        );
+    }
+
+    pub fn delete_account(&self, password: String) {
+        self.spawn(
+            "DELETE",
+            "/api/me".into(),
+            json(&DeleteAccountRequest { password }),
+            Auth::Required,
+            ApiReply::AccountDeleted,
         );
     }
 

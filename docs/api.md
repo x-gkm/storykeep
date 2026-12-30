@@ -32,6 +32,9 @@ a minute. Counted in the server's memory (`crates/server/src/limit.rs`).
 | POST | /api/auth/logout | – | 204 | clears cookie |
 | GET | /api/me | – | Me | 401 if not logged in (client uses this to check the session on startup) |
 | PATCH | /api/me | UpdateMeRequest | Me | |
+| POST | /api/me/password | ChangePasswordRequest | 204 | 403 if `current` is wrong; ends every other session of the user |
+| DELETE | /api/me/sessions | – | 204 | signs the user out everywhere else |
+| DELETE | /api/me | DeleteAccountRequest | 204 | 403 if the password is wrong; deletes the account, its boxes, items (in boxes of others too) and photos for good |
 | GET | /api/users/find?name=… | – | PublicUser | exact, case-insensitive find_name match; 404 otherwise |
 | GET | /api/connections | – | Vec\<Connection\> | pending (both directions) + accepted |
 | POST | /api/connections | ConnectRequest | 201 Connection | if the other user already has a pending request to the caller, it becomes accepted. 409 if already connected/pending. 400 on self |
