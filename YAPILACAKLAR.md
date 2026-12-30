@@ -19,6 +19,7 @@ Son güncelleme: 30 Aralık 2026. Tik (`[x]`) = yapıldı ve denendi. Boş (`[ ]
 - [x] Dosya deposu (SeaweedFS), HTTPS proxy ve uygulama tek komutla açılıyor (`docker compose up -d`)
 - [x] Yerel adres uyarısız açılıyor: http://localhost:3030
 - [x] GitHub'a SSH ile bağlanıldı, dal gönderildi, pull request açıldı (#1)
+- [x] `Dockerfile` ile sıfırdan tam derleme (Render da bunu kullanacak)
 - [x] GitHub'da otomatik testler (CI) çalışıyor
 - [x] Deneme hesapları: `esra_demo`, `gokmen_demo`
 
